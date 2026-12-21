@@ -1,0 +1,402 @@
+CREATE EXTENSION pg_change_tracking;
+SET search_path = pg_catalog;
+CREATE TABLE public.cap_a (id integer PRIMARY KEY, v text);
+CREATE TABLE public.cap_b (
+    k text COLLATE "C",
+    n integer,
+    v text,
+    PRIMARY KEY (k, n)
+);
+CREATE TABLE public.cap_pk (id integer PRIMARY KEY, v text);
+SELECT change_tracking.enable('public.cap_a');
+ enable 
+--------
+ 
+(1 row)
+
+SELECT change_tracking.enable('public.cap_b');
+ enable 
+--------
+ 
+(1 row)
+
+SELECT change_tracking.enable('public.cap_pk');
+ enable 
+--------
+ 
+(1 row)
+
+SELECT change_tracking.current_version() AS initial_version;
+ initial_version 
+-----------------
+               3
+(1 row)
+
+SELECT change_tracking.min_valid_version('public.cap_a') AS cap_a_min,
+       change_tracking.min_valid_version('public.cap_b') AS cap_b_min,
+       change_tracking.min_valid_version('public.cap_pk') AS cap_pk_min;
+ cap_a_min | cap_b_min | cap_pk_min 
+-----------+-----------+------------
+         1 |         2 |          3
+(1 row)
+
+SELECT count(*) AS capture_triggers
+FROM pg_trigger
+WHERE tgname = '_pgct_capture' AND NOT tgisinternal;
+ capture_triggers 
+------------------
+                3
+(1 row)
+
+BEGIN;
+INSERT INTO public.cap_a VALUES (1, 'a');
+INSERT INTO public.cap_b VALUES ('x', 1, 'b');
+SELECT change_tracking.current_version() AS writer_version;
+ writer_version 
+----------------
+              3
+(1 row)
+
+COMMIT;
+SELECT change_tracking.current_version() AS after_two_tables;
+ after_two_tables 
+------------------
+                4
+(1 row)
+
+SELECT id, change_version, change_operation
+FROM change_tracking.changes_1(3)
+ORDER BY id;
+ id | change_version | change_operation 
+----+----------------+------------------
+  1 |              4 | I
+(1 row)
+
+SELECT k, n, change_version, change_operation
+FROM change_tracking.changes_2(3)
+ORDER BY k, n;
+ k | n | change_version | change_operation 
+---+---+----------------+------------------
+ x | 1 |              4 | I
+(1 row)
+
+BEGIN;
+INSERT INTO public.cap_a VALUES (100, 'rollback');
+UPDATE public.cap_a SET v = 'no' WHERE id = 1;
+SELECT change_tracking.current_version() AS writer_before_rollback;
+ writer_before_rollback 
+------------------------
+                      4
+(1 row)
+
+ROLLBACK;
+SELECT change_tracking.current_version() AS after_rollback;
+ after_rollback 
+----------------
+              4
+(1 row)
+
+SELECT count(*) AS ghost_after_rollback
+FROM change_tracking.changes_1(3)
+WHERE id = 100;
+ ghost_after_rollback 
+----------------------
+                    0
+(1 row)
+
+INSERT INTO public.cap_a VALUES (2, 'reuse');
+SELECT change_tracking.current_version() AS after_reuse;
+ after_reuse 
+-------------
+           5
+(1 row)
+
+BEGIN;
+SAVEPOINT s_first;
+INSERT INTO public.cap_a VALUES (10, 'ghost');
+ROLLBACK TO SAVEPOINT s_first;
+INSERT INTO public.cap_a VALUES (11, 'kept');
+COMMIT;
+SELECT change_tracking.current_version() AS after_first_savepoint;
+ after_first_savepoint 
+-----------------------
+                     6
+(1 row)
+
+SELECT id, change_version, change_operation
+FROM change_tracking.changes_1(5)
+ORDER BY id;
+ id | change_version | change_operation 
+----+----------------+------------------
+ 11 |              6 | I
+(1 row)
+
+BEGIN;
+SAVEPOINT s_only;
+INSERT INTO public.cap_a VALUES (12, 'ghost_only');
+ROLLBACK TO SAVEPOINT s_only;
+COMMIT;
+SELECT change_tracking.current_version() AS after_only_savepoint;
+ after_only_savepoint 
+----------------------
+                    6
+(1 row)
+
+SELECT count(*) AS ghost_only_savepoint
+FROM change_tracking.changes_1(5)
+WHERE id = 12;
+ ghost_only_savepoint 
+----------------------
+                    0
+(1 row)
+
+BEGIN;
+SAVEPOINT s1;
+INSERT INTO public.cap_a VALUES (20, 'outer');
+SAVEPOINT s2;
+INSERT INTO public.cap_a VALUES (21, 'inner');
+ROLLBACK TO SAVEPOINT s2;
+UPDATE public.cap_a SET v = 'outer2' WHERE id = 20;
+COMMIT;
+SELECT change_tracking.current_version() AS after_nested_savepoint;
+ after_nested_savepoint 
+------------------------
+                      7
+(1 row)
+
+SELECT id, change_version, change_operation
+FROM change_tracking.changes_1(6)
+ORDER BY id;
+ id | change_version | change_operation 
+----+----------------+------------------
+ 20 |              7 | I
+(1 row)
+
+BEGIN;
+SAVEPOINT p1;
+SAVEPOINT p2;
+INSERT INTO public.cap_a VALUES (30, 'aborted');
+ROLLBACK TO SAVEPOINT p1;
+INSERT INTO public.cap_a VALUES (31, 'survives');
+COMMIT;
+SELECT change_tracking.current_version() AS after_parent_savepoint;
+ after_parent_savepoint 
+------------------------
+                      8
+(1 row)
+
+SELECT id, change_version, change_operation
+FROM change_tracking.changes_1(7)
+ORDER BY id;
+ id | change_version | change_operation 
+----+----------------+------------------
+ 31 |              8 | I
+(1 row)
+
+BEGIN;
+INSERT INTO public.cap_a VALUES (40, 'before');
+SAVEPOINT s_before;
+INSERT INTO public.cap_a VALUES (41, 'saved');
+ROLLBACK TO SAVEPOINT s_before;
+UPDATE public.cap_a SET v = 'before2' WHERE id = 40;
+COMMIT;
+SELECT change_tracking.current_version() AS after_acquired_before_savepoint;
+ after_acquired_before_savepoint 
+---------------------------------
+                               9
+(1 row)
+
+SELECT id, change_version, change_operation
+FROM change_tracking.changes_1(8)
+ORDER BY id;
+ id | change_version | change_operation 
+----+----------------+------------------
+ 40 |              9 | I
+(1 row)
+
+SELECT count(*) AS captured_keys,
+       min(change_version) AS first_change_version,
+       max(change_version) AS last_change_version
+FROM change_tracking.changes_1(3);
+ captured_keys | first_change_version | last_change_version 
+---------------+----------------------+---------------------
+             6 |                    4 |                   9
+(1 row)
+
+SELECT id
+FROM change_tracking.changes_1(3)
+WHERE id IN (10, 12, 21, 30, 41)
+ORDER BY id;
+ id 
+----
+(0 rows)
+
+INSERT INTO public.cap_pk VALUES (1, 'one');
+SELECT change_tracking.current_version() AS pk_insert_version;
+ pk_insert_version 
+-------------------
+                10
+(1 row)
+
+UPDATE public.cap_pk SET id = 2 WHERE id = 1;
+SELECT change_tracking.current_version() AS pk_update_version;
+ pk_update_version 
+-------------------
+                11
+(1 row)
+
+SELECT id, change_version, change_operation
+FROM change_tracking.changes_3(10)
+ORDER BY id;
+ id | change_version | change_operation 
+----+----------------+------------------
+  1 |             11 | D
+  2 |             11 | I
+(2 rows)
+
+SELECT count(*) AS after_pk_update
+FROM change_tracking.changes_3(11);
+ after_pk_update 
+-----------------
+               0
+(1 row)
+
+INSERT INTO public.cap_b VALUES ('br', 1, 'x');
+SELECT change_tracking.current_version() AS composite_insert_version;
+ composite_insert_version 
+--------------------------
+                       12
+(1 row)
+
+UPDATE public.cap_b SET k = 'us' WHERE k = 'br' AND n = 1;
+SELECT change_tracking.current_version() AS composite_key_update_version;
+ composite_key_update_version 
+------------------------------
+                           13
+(1 row)
+
+SELECT k, n, change_version, change_operation
+FROM change_tracking.changes_2(12)
+ORDER BY k, n;
+ k  | n | change_version | change_operation 
+----+---+----------------+------------------
+ br | 1 |             13 | D
+ us | 1 |             13 | I
+(2 rows)
+
+UPDATE public.cap_b SET v = 'y' WHERE k = 'us' AND n = 1;
+SELECT change_tracking.current_version() AS composite_update_version;
+ composite_update_version 
+--------------------------
+                       14
+(1 row)
+
+SELECT k, n, change_version, change_operation
+FROM change_tracking.changes_2(13)
+ORDER BY k, n;
+ k  | n | change_version | change_operation 
+----+---+----------------+------------------
+ us | 1 |             14 | U
+(1 row)
+
+-- Releasing a child savepoint must transfer version ownership to its parent.
+SELECT change_tracking.current_version() AS before_released_savepoint;
+ before_released_savepoint 
+---------------------------
+                        14
+(1 row)
+
+BEGIN;
+SAVEPOINT parent_sp;
+SAVEPOINT child_sp;
+INSERT INTO public.cap_a VALUES (9001, 'rolled back');
+RELEASE SAVEPOINT child_sp;
+ROLLBACK TO SAVEPOINT parent_sp;
+INSERT INTO public.cap_a VALUES (9002, 'survives');
+COMMIT;
+SELECT change_tracking.current_version() AS after_released_savepoint;
+ after_released_savepoint 
+--------------------------
+                       15
+(1 row)
+
+SELECT id, change_version, change_operation
+FROM change_tracking.changes_1((SELECT change_tracking.current_version() - 1))
+WHERE id IN (9001, 9002) ORDER BY id;
+  id  | change_version | change_operation 
+------+----------------+------------------
+ 9002 |             15 | I
+(1 row)
+
+SELECT change_tracking.disable('public.cap_a');
+ disable 
+---------
+ 
+(1 row)
+
+SELECT change_tracking.disable('public.cap_b');
+ disable 
+---------
+ 
+(1 row)
+
+SELECT change_tracking.disable('public.cap_pk');
+ disable 
+---------
+ 
+(1 row)
+
+SELECT count(*) AS tracked FROM change_tracking.tracked_relations;
+ tracked 
+---------
+       0
+(1 row)
+
+SELECT count(*) AS capture_triggers
+FROM pg_trigger
+WHERE tgname = '_pgct_capture' AND NOT tgisinternal;
+ capture_triggers 
+------------------
+                0
+(1 row)
+
+SELECT count(*) AS tracking_functions
+FROM pg_proc p
+JOIN pg_namespace n ON n.oid = p.pronamespace
+WHERE n.nspname IN ('change_tracking', '_change_tracking')
+  AND p.proname LIKE 'changes_%';
+ tracking_functions 
+--------------------
+                  0
+(1 row)
+
+SELECT count(*) AS tracking_row_types
+FROM pg_type t
+JOIN pg_namespace n ON n.oid = t.typnamespace
+WHERE n.nspname = '_change_tracking' AND t.typname LIKE 'changes_%_row';
+ tracking_row_types 
+--------------------
+                  0
+(1 row)
+
+SELECT count(*) AS aux_tables
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = '_change_tracking' AND c.relname LIKE 'track_%';
+ aux_tables 
+------------
+          0
+(1 row)
+
+DROP TABLE public.cap_a;
+DROP TABLE public.cap_b;
+DROP TABLE public.cap_pk;
+DROP EXTENSION pg_change_tracking;
+SELECT count(*) AS remaining_schemas
+FROM pg_namespace
+WHERE nspname IN ('change_tracking', '_change_tracking');
+ remaining_schemas 
+-------------------
+                 0
+(1 row)
+

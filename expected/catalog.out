@@ -1,0 +1,510 @@
+CREATE EXTENSION pg_change_tracking;
+SET search_path = pg_catalog;
+SELECT relation::text, tracking_id, change_function
+FROM change_tracking.tracked_relations
+ORDER BY relation::text;
+ relation | tracking_id | change_function 
+----------+-------------+-----------------
+(0 rows)
+
+CREATE FUNCTION public.pgct_expect_error(query text) RETURNS text
+LANGUAGE plpgsql AS $$
+BEGIN
+    EXECUTE query;
+    RETURN 'no error';
+EXCEPTION WHEN OTHERS THEN
+    RETURN SQLSTATE;
+END
+$$;
+CREATE ROLE pgct_unprivileged;
+CREATE ROLE pgct_owner;
+CREATE SCHEMA sales;
+CREATE SCHEMA "odd schema";
+CREATE TABLE public.uuid_table (id uuid PRIMARY KEY);
+CREATE TABLE public.text_table (code text COLLATE "C" PRIMARY KEY);
+CREATE TABLE public.numeric_table (id numeric(10,2) PRIMARY KEY);
+CREATE TABLE public.date_table (id date PRIMARY KEY);
+CREATE TABLE public.composite_table (
+    currency varchar(3) COLLATE "C",
+    reference_date date,
+    seq bigint,
+    amount numeric(8,2),
+    PRIMARY KEY (reference_date, currency) INCLUDE (amount)
+);
+CREATE TABLE public.products (id integer PRIMARY KEY);
+CREATE TABLE sales.products (id integer PRIMARY KEY);
+CREATE TABLE "odd schema"."Odd ""Products""" (
+    "Key One" integer,
+    "Key ""Two""" text COLLATE "C",
+    payload text,
+    PRIMARY KEY ("Key One", "Key ""Two""")
+);
+CREATE TABLE public.no_pk (id integer);
+CREATE TABLE public.reserved_version (change_version integer PRIMARY KEY);
+CREATE TABLE public.reserved_operation (change_operation text PRIMARY KEY);
+CREATE TABLE public.rls_table (id integer PRIMARY KEY);
+ALTER TABLE public.rls_table ENABLE ROW LEVEL SECURITY;
+CREATE TABLE public.owner_table (id integer PRIMARY KEY);
+ALTER TABLE public.owner_table OWNER TO pgct_owner;
+SELECT public.pgct_expect_error(
+    'SELECT change_tracking.enable(''public.no_pk'')') AS no_pk;
+ no_pk 
+-------
+ 0A000
+(1 row)
+
+SELECT public.pgct_expect_error(
+    'SELECT change_tracking.enable(''public.reserved_version'')')
+    AS reserved_version;
+ reserved_version 
+------------------
+ 42701
+(1 row)
+
+SELECT public.pgct_expect_error(
+    'SELECT change_tracking.enable(''public.reserved_operation'')')
+    AS reserved_operation;
+ reserved_operation 
+--------------------
+ 42701
+(1 row)
+
+SELECT public.pgct_expect_error(
+    'SELECT change_tracking.enable(''public.rls_table'')') AS rls;
+  rls  
+-------
+ 0A000
+(1 row)
+
+SELECT public.pgct_expect_error(
+    'SELECT change_tracking.enable(''public.missing'')') AS missing;
+ missing 
+---------
+ 42P01
+(1 row)
+
+SELECT public.pgct_expect_error(
+    'SELECT change_tracking.enable(NULL)') AS null_relation;
+ null_relation 
+---------------
+ 22004
+(1 row)
+
+SET ROLE pgct_unprivileged;
+SELECT public.pgct_expect_error(
+    'SELECT change_tracking.enable(''public.uuid_table'')') AS unauthorized;
+ unauthorized 
+--------------
+ 42501
+(1 row)
+
+SELECT public.pgct_expect_error(
+    'SELECT count(*) FROM _change_tracking.relations') AS internal_access;
+ internal_access 
+-----------------
+ 42501
+(1 row)
+
+RESET ROLE;
+SELECT last_version, last_tracking_id FROM _change_tracking.state;
+ last_version | last_tracking_id 
+--------------+------------------
+            0 |                0
+(1 row)
+
+SELECT count(*) AS tracked FROM change_tracking.tracked_relations;
+ tracked 
+---------
+       0
+(1 row)
+
+SELECT count(*) AS aux_tables
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = '_change_tracking' AND c.relname LIKE 'track_%';
+ aux_tables 
+------------
+          0
+(1 row)
+
+SELECT change_tracking.enable('public.uuid_table');
+ enable 
+--------
+ 
+(1 row)
+
+SELECT change_tracking.enable('public.text_table');
+ enable 
+--------
+ 
+(1 row)
+
+SELECT change_tracking.enable('public.numeric_table');
+ enable 
+--------
+ 
+(1 row)
+
+SELECT change_tracking.enable('public.date_table');
+ enable 
+--------
+ 
+(1 row)
+
+SELECT change_tracking.enable('public.composite_table');
+ enable 
+--------
+ 
+(1 row)
+
+SELECT change_tracking.enable('public.products');
+ enable 
+--------
+ 
+(1 row)
+
+SELECT change_tracking.enable('sales.products');
+ enable 
+--------
+ 
+(1 row)
+
+SELECT change_tracking.enable('"odd schema"."Odd ""Products"""');
+ enable 
+--------
+ 
+(1 row)
+
+SELECT public.pgct_expect_error(
+    'SELECT change_tracking.enable(''public.uuid_table'')') AS duplicate;
+ duplicate 
+-----------
+ 42710
+(1 row)
+
+SELECT last_version, last_tracking_id FROM _change_tracking.state;
+ last_version | last_tracking_id 
+--------------+------------------
+            8 |                8
+(1 row)
+
+SELECT count(*) AS tracked FROM change_tracking.tracked_relations;
+ tracked 
+---------
+       8
+(1 row)
+
+SELECT relation::text, tracking_id, change_function
+FROM change_tracking.tracked_relations
+ORDER BY relation::text;
+            relation             | tracking_id | change_function 
+---------------------------------+-------------+-----------------
+ "odd schema"."Odd ""Products""" |           8 | changes_8
+ public.composite_table          |           5 | changes_5
+ public.date_table               |           4 | changes_4
+ public.numeric_table            |           3 | changes_3
+ public.products                 |           6 | changes_6
+ public.text_table               |           2 | changes_2
+ public.uuid_table               |           1 | changes_1
+ sales.products                  |           7 | changes_7
+(8 rows)
+
+SELECT r.relid::regclass::text AS relation,
+       r.tracking_id,
+       r.base_version,
+       r.change_function,
+       r.order_column,
+       string_agg(pg_catalog.quote_ident(kc.column_name) || ' ' ||
+                  pg_catalog.format_type(kc.type_oid, kc.type_mod) ||
+                  CASE WHEN kc.collation_oid <> 0 THEN
+                      ' COLLATE ' || co.collname
+                  ELSE ''
+                  END,
+                  ', ' ORDER BY kc.position) AS key_columns
+FROM _change_tracking.relations r
+JOIN _change_tracking.key_columns kc ON kc.tracking_id = r.tracking_id
+LEFT JOIN pg_collation co ON co.oid = kc.collation_oid
+GROUP BY r.tracking_id, r.relid, r.base_version, r.change_function,
+         r.order_column
+ORDER BY relation;
+            relation             | tracking_id | base_version | change_function | order_column |                         key_columns                          
+---------------------------------+-------------+--------------+-----------------+--------------+--------------------------------------------------------------
+ "odd schema"."Odd ""Products""" |           8 |            8 | changes_8       | _pgct_order  | "Key One" integer, "Key ""Two""" text COLLATE C
+ public.composite_table          |           5 |            5 | changes_5       | _pgct_order  | reference_date date, currency character varying(3) COLLATE C
+ public.date_table               |           4 |            4 | changes_4       | _pgct_order  | id date
+ public.numeric_table            |           3 |            3 | changes_3       | _pgct_order  | id numeric(10,2)
+ public.products                 |           6 |            6 | changes_6       | _pgct_order  | id integer
+ public.text_table               |           2 |            2 | changes_2       | _pgct_order  | code text COLLATE C
+ public.uuid_table               |           1 |            1 | changes_1       | _pgct_order  | id uuid
+ sales.products                  |           7 |            7 | changes_7       | _pgct_order  | id integer
+(8 rows)
+
+SELECT r.relid::regclass::text AS relation,
+       string_agg(a.attname, ', ' ORDER BY a.attnum) AS aux_columns
+FROM _change_tracking.relations r
+JOIN pg_class c ON c.relname = r.aux_table
+               AND c.relnamespace = '_change_tracking'::regnamespace
+JOIN pg_attribute a ON a.attrelid = c.oid
+                   AND a.attnum > 0 AND NOT a.attisdropped
+GROUP BY r.relid
+ORDER BY relation;
+            relation             |                               aux_columns                               
+---------------------------------+-------------------------------------------------------------------------
+ "odd schema"."Odd ""Products""" | Key One, Key "Two", change_version, change_operation, _pgct_order
+ public.composite_table          | reference_date, currency, change_version, change_operation, _pgct_order
+ public.date_table               | id, change_version, change_operation, _pgct_order
+ public.numeric_table            | id, change_version, change_operation, _pgct_order
+ public.products                 | id, change_version, change_operation, _pgct_order
+ public.text_table               | code, change_version, change_operation, _pgct_order
+ public.uuid_table               | id, change_version, change_operation, _pgct_order
+ sales.products                  | id, change_version, change_operation, _pgct_order
+(8 rows)
+
+SELECT r.relid::regclass::text AS relation,
+       bool_and(a.atttypid = src.atttypid
+                AND a.atttypmod = src.atttypmod
+                AND a.attcollation = src.attcollation
+                AND a.attnotnull) AS aux_key_matches_source,
+       bool_and(a.attnum = kc.position) AS aux_key_order_matches
+FROM _change_tracking.relations r
+JOIN _change_tracking.key_columns kc ON kc.tracking_id = r.tracking_id
+JOIN pg_class c ON c.relname = r.aux_table
+               AND c.relnamespace = '_change_tracking'::regnamespace
+JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = kc.column_name
+JOIN pg_attribute src ON src.attrelid = r.relid
+                     AND src.attname = kc.column_name
+GROUP BY r.relid
+ORDER BY relation;
+            relation             | aux_key_matches_source | aux_key_order_matches 
+---------------------------------+------------------------+-----------------------
+ "odd schema"."Odd ""Products""" | t                      | t
+ public.composite_table          | t                      | t
+ public.date_table               | t                      | t
+ public.numeric_table            | t                      | t
+ public.products                 | t                      | t
+ public.text_table               | t                      | t
+ public.uuid_table               | t                      | t
+ sales.products                  | t                      | t
+(8 rows)
+
+SELECT change_tracking.disable('public.composite_table');
+ disable 
+---------
+ 
+(1 row)
+
+SELECT last_version, last_tracking_id FROM _change_tracking.state;
+ last_version | last_tracking_id 
+--------------+------------------
+            8 |                8
+(1 row)
+
+SELECT count(*) AS tracked FROM change_tracking.tracked_relations;
+ tracked 
+---------
+       7
+(1 row)
+
+SELECT count(*) AS relations FROM _change_tracking.relations;
+ relations 
+-----------
+         7
+(1 row)
+
+SELECT count(*) AS key_columns FROM _change_tracking.key_columns;
+ key_columns 
+-------------
+           8
+(1 row)
+
+SELECT count(*) AS aux_tables
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = '_change_tracking' AND c.relname LIKE 'track_%';
+ aux_tables 
+------------
+          7
+(1 row)
+
+SELECT to_regclass('_change_tracking.track_5') IS NULL AS aux_removed;
+ aux_removed 
+-------------
+ t
+(1 row)
+
+SELECT public.pgct_expect_error(
+    'SELECT change_tracking.disable(''public.composite_table'')')
+    AS disable_untracked;
+ disable_untracked 
+-------------------
+ 42704
+(1 row)
+
+SET ROLE pgct_unprivileged;
+SELECT public.pgct_expect_error(
+    'SELECT change_tracking.disable(''public.uuid_table'')')
+    AS unauthorized_disable;
+ unauthorized_disable 
+----------------------
+ 42501
+(1 row)
+
+RESET ROLE;
+SET ROLE pgct_owner;
+SELECT change_tracking.enable('public.owner_table');
+ enable 
+--------
+ 
+(1 row)
+
+SELECT relation::text, tracking_id, change_function
+FROM change_tracking.tracked_relations
+WHERE relation = 'public.owner_table'::regclass;
+      relation      | tracking_id | change_function 
+--------------------+-------------+-----------------
+ public.owner_table |           9 | changes_9
+(1 row)
+
+RESET ROLE;
+SELECT to_regprocedure('change_tracking.changes_9(bigint)') IS NOT NULL
+       AS typed_function_created,
+       to_regtype('_change_tracking.changes_9_row') IS NOT NULL
+       AS row_type_created;
+ typed_function_created | row_type_created 
+------------------------+------------------
+ t                      | t
+(1 row)
+
+SET ROLE pgct_owner;
+SELECT change_tracking.disable('public.owner_table');
+ disable 
+---------
+ 
+(1 row)
+
+RESET ROLE;
+SELECT to_regprocedure('change_tracking.changes_9(bigint)') IS NULL
+       AS typed_function_removed,
+       to_regtype('_change_tracking.changes_9_row') IS NULL
+       AS row_type_removed;
+ typed_function_removed | row_type_removed 
+------------------------+------------------
+ t                      | t
+(1 row)
+
+SELECT last_version, last_tracking_id FROM _change_tracking.state;
+ last_version | last_tracking_id 
+--------------+------------------
+            9 |                9
+(1 row)
+
+SELECT count(*) AS tracked FROM change_tracking.tracked_relations;
+ tracked 
+---------
+       7
+(1 row)
+
+CREATE TABLE _change_tracking.track_10 (x integer);
+SELECT public.pgct_expect_error(
+    'SELECT change_tracking.enable(''public.owner_table'')')
+    AS create_table_failure;
+ create_table_failure 
+----------------------
+ 42P07
+(1 row)
+
+SELECT last_version, last_tracking_id FROM _change_tracking.state;
+ last_version | last_tracking_id 
+--------------+------------------
+            9 |                9
+(1 row)
+
+SELECT count(*) AS tracked FROM change_tracking.tracked_relations;
+ tracked 
+---------
+       7
+(1 row)
+
+SELECT count(*) AS relations FROM _change_tracking.relations;
+ relations 
+-----------
+         7
+(1 row)
+
+SELECT count(*) AS key_columns FROM _change_tracking.key_columns;
+ key_columns 
+-------------
+           8
+(1 row)
+
+DROP TABLE _change_tracking.track_10;
+DO $$
+DECLARE
+    tracked regclass;
+BEGIN
+    FOR tracked IN SELECT relation FROM change_tracking.tracked_relations
+    LOOP
+        PERFORM change_tracking.disable(tracked);
+    END LOOP;
+END
+$$;
+SELECT count(*) AS tracked FROM change_tracking.tracked_relations;
+ tracked 
+---------
+       0
+(1 row)
+
+SELECT count(*) AS relations FROM _change_tracking.relations;
+ relations 
+-----------
+         0
+(1 row)
+
+SELECT count(*) AS key_columns FROM _change_tracking.key_columns;
+ key_columns 
+-------------
+           0
+(1 row)
+
+SELECT count(*) AS aux_tables
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = '_change_tracking' AND c.relname LIKE 'track_%';
+ aux_tables 
+------------
+          0
+(1 row)
+
+SELECT last_version, last_tracking_id FROM _change_tracking.state;
+ last_version | last_tracking_id 
+--------------+------------------
+            9 |                9
+(1 row)
+
+DROP EXTENSION pg_change_tracking;
+SELECT count(*) AS remaining_schemas
+FROM pg_namespace
+WHERE nspname IN ('change_tracking', '_change_tracking');
+ remaining_schemas 
+-------------------
+                 0
+(1 row)
+
+DROP FUNCTION public.pgct_expect_error(text);
+DROP TABLE public.uuid_table;
+DROP TABLE public.text_table;
+DROP TABLE public.numeric_table;
+DROP TABLE public.date_table;
+DROP TABLE public.composite_table;
+DROP TABLE public.products;
+DROP TABLE public.no_pk;
+DROP TABLE public.reserved_version;
+DROP TABLE public.reserved_operation;
+DROP TABLE public.rls_table;
+DROP TABLE public.owner_table;
+DROP TABLE sales.products;
+DROP SCHEMA sales;
+DROP TABLE "odd schema"."Odd ""Products""";
+DROP SCHEMA "odd schema";
+DROP ROLE pgct_unprivileged;
+DROP ROLE pgct_owner;

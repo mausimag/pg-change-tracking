@@ -1,0 +1,445 @@
+CREATE EXTENSION pg_change_tracking;
+SET search_path = pg_catalog;
+CREATE FUNCTION public.pgct_expect_error(query text) RETURNS text
+LANGUAGE plpgsql AS $$
+BEGIN
+    EXECUTE query;
+    RETURN 'no error';
+EXCEPTION WHEN OTHERS THEN
+    RETURN SQLSTATE;
+END
+$$;
+CREATE TABLE public.read_matrix (id integer PRIMARY KEY, v text);
+CREATE TABLE public.read_sync (
+    id integer PRIMARY KEY,
+    name text,
+    price numeric(8,2)
+);
+INSERT INTO public.read_sync VALUES
+    (1, 'a', 10.00),
+    (2, 'b', 20.00),
+    (3, 'c', 30.00);
+CREATE TABLE public.read_replica (
+    id integer PRIMARY KEY,
+    name text,
+    price numeric(8,2)
+);
+CREATE TABLE public.read_composite (
+    currency varchar(3) COLLATE "C",
+    reference_date date,
+    v text,
+    PRIMARY KEY (currency, reference_date)
+);
+CREATE TABLE public.read_rls (id integer PRIMARY KEY);
+ALTER TABLE public.read_rls ENABLE ROW LEVEL SECURITY;
+CREATE ROLE pgct_reader;
+SELECT public.pgct_expect_error(
+    'SELECT change_tracking.enable(''public.read_rls'')') AS rls_enable;
+ rls_enable 
+------------
+ 0A000
+(1 row)
+
+SELECT public.pgct_expect_error(
+    'SELECT change_tracking.min_valid_version(''public.read_rls'')')
+    AS min_valid_untracked;
+ min_valid_untracked 
+---------------------
+ 42704
+(1 row)
+
+SELECT public.pgct_expect_error(
+    'SELECT change_tracking.min_valid_version(''public.missing'')')
+    AS min_valid_missing;
+ min_valid_missing 
+-------------------
+ 42P01
+(1 row)
+
+SELECT public.pgct_expect_error(
+    'SELECT change_tracking.min_valid_version(NULL)') AS min_valid_null;
+ min_valid_null 
+----------------
+ 22004
+(1 row)
+
+SELECT change_tracking.enable('public.read_matrix');
+ enable 
+--------
+ 
+(1 row)
+
+SELECT change_tracking.enable('public.read_sync');
+ enable 
+--------
+ 
+(1 row)
+
+SELECT change_tracking.enable('public.read_composite');
+ enable 
+--------
+ 
+(1 row)
+
+SELECT change_tracking.current_version() AS initial_version;
+ initial_version 
+-----------------
+               3
+(1 row)
+
+SELECT change_tracking.min_valid_version('public.read_matrix') AS matrix_min,
+       change_tracking.min_valid_version('public.read_sync') AS sync_min,
+       change_tracking.min_valid_version('public.read_composite') AS composite_min;
+ matrix_min | sync_min | composite_min 
+------------+----------+---------------
+          1 |        2 |             3
+(1 row)
+
+INSERT INTO public.read_matrix VALUES (1, 'one');
+UPDATE public.read_matrix SET v = 'two' WHERE id = 1;
+DELETE FROM public.read_matrix WHERE id = 1;
+INSERT INTO public.read_matrix VALUES (1, 'three');
+UPDATE public.read_matrix SET v = 'four' WHERE id = 1;
+INSERT INTO public.read_matrix VALUES (2, 'two');
+DELETE FROM public.read_matrix WHERE id = 2;
+SELECT change_tracking.current_version() AS matrix_final_version;
+ matrix_final_version 
+----------------------
+                   10
+(1 row)
+
+-- Consolidated rows for each checkpoint value.
+SELECT v.checkpoint, ct.id, ct.change_version, ct.change_operation
+FROM generate_series(3, 10) AS v(checkpoint)
+CROSS JOIN LATERAL change_tracking.changes_1(v.checkpoint) AS ct
+ORDER BY v.checkpoint, ct.id;
+ checkpoint | id | change_version | change_operation 
+------------+----+----------------+------------------
+          3 |  1 |              8 | I
+          4 |  1 |              8 | U
+          5 |  1 |              8 | U
+          6 |  1 |              8 | I
+          7 |  1 |              8 | U
+          9 |  2 |             10 | D
+(6 rows)
+
+SELECT change_tracking.current_version() AS sync_checkpoint_before;
+ sync_checkpoint_before 
+------------------------
+                     10
+(1 row)
+
+INSERT INTO public.read_replica SELECT * FROM public.read_sync;
+INSERT INTO public.read_sync VALUES (4, 'd', 40.00);
+UPDATE public.read_sync SET price = 11.00 WHERE id = 1;
+UPDATE public.read_sync SET price = 12.00 WHERE id = 1;
+DELETE FROM public.read_sync WHERE id = 2;
+UPDATE public.read_sync SET name = 'cc' WHERE id = 3;
+SELECT change_tracking.current_version() AS sync_current_version;
+ sync_current_version 
+----------------------
+                   15
+(1 row)
+
+BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY;
+SELECT change_tracking.current_version() AS rr_version;
+ rr_version 
+------------
+         15
+(1 row)
+
+SELECT ct.id, ct.change_version, ct.change_operation, s.name, s.price
+FROM change_tracking.changes_2(10) AS ct
+LEFT JOIN public.read_sync AS s ON s.id = ct.id
+ORDER BY ct.id;
+ id | change_version | change_operation | name | price 
+----+----------------+------------------+------+-------
+  1 |             13 | U                | a    | 12.00
+  2 |             14 | D                |      |      
+  3 |             15 | U                | cc   | 30.00
+  4 |             11 | I                | d    | 40.00
+(4 rows)
+
+COMMIT;
+-- Replica sync, bidirectional comparison, and idempotent replay.
+INSERT INTO public.read_replica (id, name, price)
+SELECT ct.id, s.name, s.price
+FROM change_tracking.changes_2(10) AS ct
+JOIN public.read_sync AS s ON s.id = ct.id
+WHERE ct.change_operation IN ('I', 'U')
+ON CONFLICT (id) DO UPDATE
+SET name = EXCLUDED.name, price = EXCLUDED.price;
+DELETE FROM public.read_replica AS r
+WHERE EXISTS (
+    SELECT 1
+    FROM change_tracking.changes_2(10) AS ct
+    WHERE ct.id = r.id AND ct.change_operation = 'D'
+);
+SELECT 'missing_in_replica' AS direction, id, name, price
+FROM (
+    SELECT id, name, price FROM public.read_sync
+    EXCEPT
+    SELECT id, name, price FROM public.read_replica
+) missing
+UNION ALL
+SELECT 'extra_in_replica', id, name, price
+FROM (
+    SELECT id, name, price FROM public.read_replica
+    EXCEPT
+    SELECT id, name, price FROM public.read_sync
+) extra
+ORDER BY direction, id;
+ direction | id | name | price 
+-----------+----+------+-------
+(0 rows)
+
+INSERT INTO public.read_replica (id, name, price)
+SELECT ct.id, s.name, s.price
+FROM change_tracking.changes_2(10) AS ct
+JOIN public.read_sync AS s ON s.id = ct.id
+WHERE ct.change_operation IN ('I', 'U')
+ON CONFLICT (id) DO UPDATE
+SET name = EXCLUDED.name, price = EXCLUDED.price;
+DELETE FROM public.read_replica AS r
+WHERE EXISTS (
+    SELECT 1
+    FROM change_tracking.changes_2(10) AS ct
+    WHERE ct.id = r.id AND ct.change_operation = 'D'
+);
+SELECT 'missing_in_replica' AS direction, id, name, price
+FROM (
+    SELECT id, name, price FROM public.read_sync
+    EXCEPT
+    SELECT id, name, price FROM public.read_replica
+) missing
+UNION ALL
+SELECT 'extra_in_replica', id, name, price
+FROM (
+    SELECT id, name, price FROM public.read_replica
+    EXCEPT
+    SELECT id, name, price FROM public.read_sync
+) extra
+ORDER BY direction, id;
+ direction | id | name | price 
+-----------+----+------+-------
+(0 rows)
+
+SELECT change_tracking.current_version() AS sync_checkpoint_after;
+ sync_checkpoint_after 
+-----------------------
+                    15
+(1 row)
+
+SELECT count(*) AS sync_changes_after_checkpoint
+FROM change_tracking.changes_2(15);
+ sync_changes_after_checkpoint 
+-------------------------------
+                             0
+(1 row)
+
+-- Composite key, collation, and typed row metadata.
+INSERT INTO public.read_composite VALUES ('br', '2026-01-01', 'x');
+SELECT change_tracking.current_version() AS composite_insert_version;
+ composite_insert_version 
+--------------------------
+                       16
+(1 row)
+
+UPDATE public.read_composite
+SET currency = 'us'
+WHERE currency = 'br' AND reference_date = '2026-01-01';
+SELECT change_tracking.current_version() AS composite_key_update_version;
+ composite_key_update_version 
+------------------------------
+                           17
+(1 row)
+
+SELECT currency, reference_date, change_version, change_operation
+FROM change_tracking.changes_3(16)
+ORDER BY currency, reference_date;
+ currency | reference_date | change_version | change_operation 
+----------+----------------+----------------+------------------
+ br       | 01-01-2026     |             17 | D
+ us       | 01-01-2026     |             17 | I
+(2 rows)
+
+SELECT currency, pg_collation_for(currency) AS collation
+FROM change_tracking.changes_3(16)
+ORDER BY currency;
+ currency | collation 
+----------+-----------
+ br       | "C"
+ us       | "C"
+(2 rows)
+
+SELECT a.attname,
+       pg_catalog.format_type(a.atttypid, a.atttypmod) AS type,
+       CASE
+           WHEN a.attcollation = 0 THEN NULL
+           ELSE (SELECT co.collname FROM pg_collation co
+                 WHERE co.oid = a.attcollation)
+       END AS collation
+FROM pg_attribute a
+WHERE a.attrelid = '_change_tracking.changes_3_row'::regclass
+  AND a.attnum > 0 AND NOT a.attisdropped
+ORDER BY a.attnum;
+     attname      |         type         | collation 
+------------------+----------------------+-----------
+ currency         | character varying(3) | C
+ reference_date   | date                 | 
+ change_version   | bigint               | 
+ change_operation | character(1)         | default
+(4 rows)
+
+SELECT public.pgct_expect_error(
+    'SELECT * FROM change_tracking.changes_1(0)') AS expired_checkpoint;
+ expired_checkpoint 
+--------------------
+ 22023
+(1 row)
+
+SELECT public.pgct_expect_error(
+    'SELECT * FROM change_tracking.changes_1(18)') AS future_checkpoint;
+ future_checkpoint 
+-------------------
+ 22023
+(1 row)
+
+SELECT public.pgct_expect_error(
+    'SELECT * FROM change_tracking.changes_1(-1)') AS negative_checkpoint;
+ negative_checkpoint 
+---------------------
+ 22023
+(1 row)
+
+SELECT public.pgct_expect_error(
+    'SELECT * FROM change_tracking.changes_1(NULL)') AS null_checkpoint;
+ null_checkpoint 
+-----------------
+ 22004
+(1 row)
+
+SET ROLE pgct_reader;
+SELECT change_tracking.current_version() AS reader_current_version;
+ reader_current_version 
+------------------------
+                     17
+(1 row)
+
+SELECT public.pgct_expect_error(
+    'SELECT * FROM change_tracking.changes_1(3)') AS unauthorized_changes;
+ unauthorized_changes 
+----------------------
+ 42501
+(1 row)
+
+SELECT public.pgct_expect_error(
+    'SELECT change_tracking.min_valid_version(''public.read_matrix'')')
+    AS unauthorized_min_valid;
+ unauthorized_min_valid 
+------------------------
+ 42501
+(1 row)
+
+RESET ROLE;
+GRANT SELECT ON public.read_matrix TO pgct_reader;
+SET ROLE pgct_reader;
+SELECT id, change_version, change_operation
+FROM change_tracking.changes_1(3)
+ORDER BY id;
+ id | change_version | change_operation 
+----+----------------+------------------
+  1 |              8 | I
+(1 row)
+
+SELECT change_tracking.min_valid_version('public.read_matrix') AS readable_min;
+ readable_min 
+--------------
+            1
+(1 row)
+
+SELECT id, change_version, change_operation
+FROM change_tracking.changes_1(9)
+ORDER BY id;
+ id | change_version | change_operation 
+----+----------------+------------------
+  2 |             10 | D
+(1 row)
+
+RESET ROLE;
+SELECT change_tracking.disable('public.read_matrix');
+ disable 
+---------
+ 
+(1 row)
+
+SELECT change_tracking.disable('public.read_sync');
+ disable 
+---------
+ 
+(1 row)
+
+SELECT change_tracking.disable('public.read_composite');
+ disable 
+---------
+ 
+(1 row)
+
+SELECT count(*) AS tracked FROM change_tracking.tracked_relations;
+ tracked 
+---------
+       0
+(1 row)
+
+SELECT count(*) AS capture_triggers
+FROM pg_trigger
+WHERE tgname = '_pgct_capture' AND NOT tgisinternal;
+ capture_triggers 
+------------------
+                0
+(1 row)
+
+SELECT count(*) AS tracking_functions
+FROM pg_proc p
+JOIN pg_namespace n ON n.oid = p.pronamespace
+WHERE n.nspname IN ('change_tracking', '_change_tracking')
+  AND p.proname LIKE 'changes_%';
+ tracking_functions 
+--------------------
+                  0
+(1 row)
+
+SELECT count(*) AS tracking_row_types
+FROM pg_type t
+JOIN pg_namespace n ON n.oid = t.typnamespace
+WHERE n.nspname = '_change_tracking' AND t.typname LIKE 'changes_%_row';
+ tracking_row_types 
+--------------------
+                  0
+(1 row)
+
+SELECT count(*) AS aux_tables
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = '_change_tracking' AND c.relname LIKE 'track_%';
+ aux_tables 
+------------
+          0
+(1 row)
+
+DROP FUNCTION public.pgct_expect_error(text);
+DROP TABLE public.read_matrix;
+DROP TABLE public.read_sync;
+DROP TABLE public.read_replica;
+DROP TABLE public.read_composite;
+DROP TABLE public.read_rls;
+DROP ROLE pgct_reader;
+DROP EXTENSION pg_change_tracking;
+SELECT count(*) AS remaining_schemas
+FROM pg_namespace
+WHERE nspname IN ('change_tracking', '_change_tracking');
+ remaining_schemas 
+-------------------
+                 0
+(1 row)
+

@@ -1,0 +1,90 @@
+Parsed test spec with 2 sessions
+
+starting permutation: c_seed_insert c_seed_update1 c_seed_update2 c_seed_age r_begin r_before_min r_before_changes r_before_current c_cleanup c_state c_versions r_after_min r_after_changes r_after_current r_commit r2_begin r2_min r2_changes_3 r2_current r2_expired r2_rollback
+configure
+---------
+         
+(1 row)
+
+step c_seed_insert: INSERT INTO public.iso_cleanup VALUES (1, 'a');
+step c_seed_update1: UPDATE public.iso_cleanup SET v = 'b' WHERE id = 1;
+step c_seed_update2: UPDATE public.iso_cleanup SET v = 'c' WHERE id = 1;
+step c_seed_age: UPDATE _change_tracking.versions SET committed_at = now() - interval '2 hours' WHERE version IN (1, 2, 3);
+step r_begin: BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY;
+step r_before_min: SELECT change_tracking.min_valid_version('public.iso_cleanup');
+min_valid_version
+-----------------
+                1
+(1 row)
+
+step r_before_changes: SELECT id, change_version, change_operation FROM change_tracking.changes_1(1);
+id|change_version|change_operation
+--+--------------+----------------
+ 1|             4|I               
+(1 row)
+
+step r_before_current: SELECT change_tracking.current_version();
+current_version
+---------------
+              4
+(1 row)
+
+step c_cleanup: SELECT change_tracking.cleanup();
+cleanup
+-------
+      3
+(1 row)
+
+step c_state: SELECT cleaned_through FROM _change_tracking.state;
+cleaned_through
+---------------
+              3
+(1 row)
+
+step c_versions: SELECT count(*) FROM _change_tracking.versions;
+count
+-----
+    1
+(1 row)
+
+step r_after_min: SELECT change_tracking.min_valid_version('public.iso_cleanup');
+min_valid_version
+-----------------
+                1
+(1 row)
+
+step r_after_changes: SELECT id, change_version, change_operation FROM change_tracking.changes_1(1);
+id|change_version|change_operation
+--+--------------+----------------
+ 1|             4|I               
+(1 row)
+
+step r_after_current: SELECT change_tracking.current_version();
+current_version
+---------------
+              4
+(1 row)
+
+step r_commit: COMMIT;
+step r2_begin: BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY;
+step r2_min: SELECT change_tracking.min_valid_version('public.iso_cleanup');
+min_valid_version
+-----------------
+                3
+(1 row)
+
+step r2_changes_3: SELECT id, change_version, change_operation FROM change_tracking.changes_1(3);
+id|change_version|change_operation
+--+--------------+----------------
+ 1|             4|U               
+(1 row)
+
+step r2_current: SELECT change_tracking.current_version();
+current_version
+---------------
+              4
+(1 row)
+
+step r2_expired: SELECT * FROM change_tracking.changes_1(2);
+ERROR:  checkpoint version 2 is no longer valid for relation "iso_cleanup"
+step r2_rollback: ROLLBACK;

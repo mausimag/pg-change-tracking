@@ -1,0 +1,452 @@
+CREATE EXTENSION pg_change_tracking;
+SET search_path = pg_catalog;
+SET client_min_messages = warning;
+CREATE FUNCTION public.pgct_expect_error(query text) RETURNS text
+LANGUAGE plpgsql AS $$
+BEGIN
+    EXECUTE query;
+    RETURN 'no error';
+EXCEPTION WHEN OTHERS THEN
+    RETURN SQLSTATE;
+END
+$$;
+CREATE ROLE pgct_cleanup_user;
+CREATE TABLE public.cleanup_t (id integer PRIMARY KEY, v text);
+SELECT change_tracking.enable('public.cleanup_t');
+ enable 
+--------
+ 
+(1 row)
+
+SELECT public.pgct_expect_error(
+    'SELECT change_tracking.configure(change_retention => INTERVAL ''0 seconds'')')
+    AS zero_retention;
+ zero_retention 
+----------------
+ 22023
+(1 row)
+
+SELECT public.pgct_expect_error(
+    'SELECT change_tracking.configure(change_retention => INTERVAL ''-1 hour'')')
+    AS negative_retention;
+ negative_retention 
+--------------------
+ 22023
+(1 row)
+
+SELECT public.pgct_expect_error(
+    'SELECT change_tracking.cleanup(0)') AS zero_batch;
+ zero_batch 
+------------
+ 22023
+(1 row)
+
+SELECT public.pgct_expect_error(
+    'SELECT change_tracking.cleanup(NULL)') AS null_batch;
+ null_batch 
+------------
+ 22004
+(1 row)
+
+SET ROLE pgct_cleanup_user;
+SELECT public.pgct_expect_error(
+    'SELECT change_tracking.configure(change_retention => INTERVAL ''1 hour'')')
+    AS unauthorized_configure;
+ unauthorized_configure 
+------------------------
+ 42501
+(1 row)
+
+SELECT public.pgct_expect_error(
+    'SELECT change_tracking.cleanup()') AS unauthorized_cleanup;
+ unauthorized_cleanup 
+----------------------
+ 42501
+(1 row)
+
+RESET ROLE;
+SELECT change_tracking.configure();
+ configure 
+-----------
+ 
+(1 row)
+
+SELECT change_retention FROM _change_tracking.state;
+ change_retention 
+------------------
+ @ 2 days
+(1 row)
+
+INSERT INTO public.cleanup_t VALUES (1, 'a');
+UPDATE public.cleanup_t SET v = 'a2' WHERE id = 1;
+UPDATE public.cleanup_t SET v = 'a3' WHERE id = 1;
+UPDATE public.cleanup_t SET v = 'a4' WHERE id = 1;
+SELECT change_tracking.current_version() AS initial_version;
+ initial_version 
+-----------------
+               5
+(1 row)
+
+BEGIN;
+UPDATE _change_tracking.versions
+SET committed_at = now() - interval '2 days'
+WHERE version = 1;
+UPDATE _change_tracking.versions
+SET committed_at = now() - interval '2 days' + interval '1 microsecond'
+WHERE version = 2;
+SELECT change_tracking.cleanup(10) AS exact_boundary_cleaned;
+ exact_boundary_cleaned 
+------------------------
+                      1
+(1 row)
+
+SELECT change_tracking.cleanup(10) AS boundary_not_crossed;
+ boundary_not_crossed 
+----------------------
+                    0
+(1 row)
+
+SELECT change_tracking.current_version() AS version_after_boundary;
+ version_after_boundary 
+------------------------
+                      5
+(1 row)
+
+SELECT change_tracking.min_valid_version('public.cleanup_t')
+       AS min_valid_after_boundary;
+ min_valid_after_boundary 
+--------------------------
+                        1
+(1 row)
+
+COMMIT;
+SELECT change_tracking.configure(change_retention => interval '1 hour');
+ configure 
+-----------
+ 
+(1 row)
+
+SELECT change_retention FROM _change_tracking.state;
+ change_retention 
+------------------
+ @ 1 hour
+(1 row)
+
+UPDATE _change_tracking.versions
+SET committed_at = now() - interval '2 hours'
+WHERE version IN (2, 3, 4);
+SELECT change_tracking.cleanup(2) AS first_batch;
+ first_batch 
+-------------
+           2
+(1 row)
+
+SELECT change_tracking.current_version() AS version_after_batch1;
+ version_after_batch1 
+----------------------
+                    5
+(1 row)
+
+SELECT change_tracking.min_valid_version('public.cleanup_t')
+       AS min_valid_after_batch1;
+ min_valid_after_batch1 
+------------------------
+                      3
+(1 row)
+
+SELECT public.pgct_expect_error(
+    'SELECT * FROM change_tracking.changes_1(2)') AS expired_checkpoint;
+ expired_checkpoint 
+--------------------
+ 22023
+(1 row)
+
+SELECT id, change_version, change_operation
+FROM change_tracking.changes_1(3)
+ORDER BY id;
+ id | change_version | change_operation 
+----+----------------+------------------
+  1 |              5 | U
+(1 row)
+
+SELECT count(*) AS remaining_versions_after_batch1
+FROM _change_tracking.versions WHERE version >= 4;
+ remaining_versions_after_batch1 
+---------------------------------
+                               2
+(1 row)
+
+SELECT change_tracking.cleanup(2) AS second_batch;
+ second_batch 
+--------------
+            1
+(1 row)
+
+SELECT change_tracking.current_version() AS version_after_batch2;
+ version_after_batch2 
+----------------------
+                    5
+(1 row)
+
+SELECT change_tracking.min_valid_version('public.cleanup_t')
+       AS min_valid_after_batch2;
+ min_valid_after_batch2 
+------------------------
+                      4
+(1 row)
+
+SELECT public.pgct_expect_error(
+    'SELECT * FROM change_tracking.changes_1(3)') AS expired_after_batch2;
+ expired_after_batch2 
+----------------------
+ 22023
+(1 row)
+
+SELECT id, change_version, change_operation
+FROM change_tracking.changes_1(4)
+ORDER BY id;
+ id | change_version | change_operation 
+----+----------------+------------------
+  1 |              5 | U
+(1 row)
+
+SELECT change_tracking.cleanup(10) AS no_more_eligible;
+ no_more_eligible 
+------------------
+                0
+(1 row)
+
+BEGIN;
+INSERT INTO public.cleanup_t VALUES (3, 'long');
+SELECT count(*) AS pending_commit_time
+FROM _change_tracking.versions
+WHERE version = 6 AND committed_at IS NULL;
+ pending_commit_time 
+---------------------
+                   1
+(1 row)
+
+SET CONSTRAINTS ALL IMMEDIATE;
+COMMIT;
+SELECT change_tracking.cleanup(10) AS first_observation;
+ first_observation 
+-------------------
+                 0
+(1 row)
+
+SELECT version, committed_at > now() - interval '1 hour' AS recent_after_observation
+FROM _change_tracking.versions WHERE version = 6;
+ version | recent_after_observation 
+---------+--------------------------
+       6 | t
+(1 row)
+
+UPDATE _change_tracking.versions
+SET committed_at = now() - interval '2 hours'
+WHERE version = 5;
+SELECT change_tracking.cleanup(10) AS cleanup_before_long_check;
+ cleanup_before_long_check 
+---------------------------
+                         1
+(1 row)
+
+SELECT change_tracking.cleanup(10) AS long_transaction_retained;
+ long_transaction_retained 
+---------------------------
+                         0
+(1 row)
+
+SELECT count(*) AS long_version_present
+FROM _change_tracking.versions WHERE version = 6;
+ long_version_present 
+----------------------
+                    1
+(1 row)
+
+SELECT change_tracking.min_valid_version('public.cleanup_t')
+       AS min_valid_after_long;
+ min_valid_after_long 
+----------------------
+                    5
+(1 row)
+
+SELECT id, change_version, change_operation
+FROM change_tracking.changes_1(5)
+ORDER BY id;
+ id | change_version | change_operation 
+----+----------------+------------------
+  3 |              6 | I
+(1 row)
+
+INSERT INTO public.cleanup_t VALUES (4, 'four');
+INSERT INTO public.cleanup_t VALUES (5, 'five');
+SELECT change_tracking.current_version() AS version_before_failure;
+ version_before_failure 
+------------------------
+                      8
+(1 row)
+
+UPDATE _change_tracking.versions
+SET committed_at = now() - interval '2 hours'
+WHERE version IN (6, 7, 8);
+CREATE FUNCTION public.pgct_fail_cleanup() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'simulated cleanup failure';
+END
+$$;
+CREATE TRIGGER fail_cleanup
+BEFORE DELETE ON _change_tracking.track_1
+FOR EACH STATEMENT EXECUTE FUNCTION public.pgct_fail_cleanup();
+SELECT public.pgct_expect_error(
+    'SELECT change_tracking.cleanup(10)') AS cleanup_failure;
+ cleanup_failure 
+-----------------
+ P0001
+(1 row)
+
+SELECT change_tracking.current_version() AS version_after_failure;
+ version_after_failure 
+-----------------------
+                     8
+(1 row)
+
+SELECT change_tracking.min_valid_version('public.cleanup_t')
+       AS min_valid_after_failure;
+ min_valid_after_failure 
+-------------------------
+                       5
+(1 row)
+
+SELECT count(*) AS versions_after_failure
+FROM _change_tracking.versions WHERE version BETWEEN 6 AND 8;
+ versions_after_failure 
+------------------------
+                      3
+(1 row)
+
+SELECT count(*) AS aux_rows_after_failure
+FROM _change_tracking.track_1 WHERE change_version BETWEEN 6 AND 8;
+ aux_rows_after_failure 
+------------------------
+                      3
+(1 row)
+
+SELECT id, change_version, change_operation
+FROM change_tracking.changes_1(5)
+ORDER BY id;
+ id | change_version | change_operation 
+----+----------------+------------------
+  3 |              6 | I
+  4 |              7 | I
+  5 |              8 | I
+(3 rows)
+
+DROP TRIGGER fail_cleanup ON _change_tracking.track_1;
+DROP FUNCTION public.pgct_fail_cleanup();
+SELECT change_tracking.cleanup(2) AS batch_after_failure;
+ batch_after_failure 
+---------------------
+                   2
+(1 row)
+
+SELECT change_tracking.min_valid_version('public.cleanup_t')
+       AS min_valid_after_failure_batch;
+ min_valid_after_failure_batch 
+-------------------------------
+                             7
+(1 row)
+
+SELECT public.pgct_expect_error(
+    'SELECT * FROM change_tracking.changes_1(6)') AS expired_after_failure_batch;
+ expired_after_failure_batch 
+-----------------------------
+ 22023
+(1 row)
+
+SELECT id, change_version, change_operation
+FROM change_tracking.changes_1(7)
+ORDER BY id;
+ id | change_version | change_operation 
+----+----------------+------------------
+  5 |              8 | I
+(1 row)
+
+SELECT change_tracking.cleanup(2) AS final_batch;
+ final_batch 
+-------------
+           1
+(1 row)
+
+SELECT change_tracking.current_version() AS version_after_final_batch;
+ version_after_final_batch 
+---------------------------
+                         8
+(1 row)
+
+SELECT change_tracking.min_valid_version('public.cleanup_t')
+       AS min_valid_after_final_batch;
+ min_valid_after_final_batch 
+-----------------------------
+                           8
+(1 row)
+
+SELECT count(*) AS versions_remaining FROM _change_tracking.versions;
+ versions_remaining 
+--------------------
+                  0
+(1 row)
+
+SELECT public.pgct_expect_error(
+    'SELECT * FROM change_tracking.changes_1(7)') AS expired_after_final_batch;
+ expired_after_final_batch 
+---------------------------
+ 22023
+(1 row)
+
+SELECT count(*) AS changes_at_clean_floor
+FROM change_tracking.changes_1(8);
+ changes_at_clean_floor 
+------------------------
+                      0
+(1 row)
+
+SELECT count(*) AS source_rows_after_cleanup FROM public.cleanup_t;
+ source_rows_after_cleanup 
+---------------------------
+                         4
+(1 row)
+
+INSERT INTO public.cleanup_t VALUES (6, 'after-cleanup');
+SELECT change_tracking.current_version() AS version_after_new_change;
+ version_after_new_change 
+--------------------------
+                        9
+(1 row)
+
+SELECT id, change_version, change_operation
+FROM change_tracking.changes_1(8)
+ORDER BY id;
+ id | change_version | change_operation 
+----+----------------+------------------
+  6 |              9 | I
+(1 row)
+
+SELECT change_tracking.disable('public.cleanup_t');
+ disable 
+---------
+ 
+(1 row)
+
+DROP FUNCTION public.pgct_expect_error(text);
+DROP TABLE public.cleanup_t;
+DROP ROLE pgct_cleanup_user;
+DROP EXTENSION pg_change_tracking;
+SELECT count(*) AS remaining_schemas
+FROM pg_namespace
+WHERE nspname IN ('change_tracking', '_change_tracking');
+ remaining_schemas 
+-------------------
+                 0
+(1 row)
+

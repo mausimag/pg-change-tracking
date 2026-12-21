@@ -1,0 +1,17 @@
+{
+  "name": "pg-change-tracking",
+  "build": {
+    "dockerfile": "Dockerfile",
+    "context": ".."
+  },
+  "containerEnv": {
+    "POSTGRES_PASSWORD": "dev",
+    "PGPASSWORD": "dev",
+    "PGHOST": "localhost",
+    "PGUSER": "postgres"
+  },
+  "overrideCommand": false,
+  "remoteUser": "root",
+  "postCreateCommand": "make clean && bear -- make && make install",
+  "postStartCommand": "git config --global --add safe.directory \"${containerWorkspaceFolder}\""
+}
