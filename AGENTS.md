@@ -1,95 +1,63 @@
 # Working on pg-change-tracking
 
-Read README.md before changing the project. Document public contract changes
-alongside the code, and keep README.md, docs/architecture.md, and the validated
-commands in sync with actual behavior and tests.
+This repository targets PostgreSQL 18, C and PGXS. Trigger capture is the
+default. Logical decoding is an experiment with a separately built consumer.
+Keep the default installation independent of the consumer, replication slots
+and preload settings.
 
-## Scope
+## Before editing
 
-- Use C, PGXS, and PostgreSQL 18 as the baseline. Keep the container
-  lightweight and avoid adding dependencies or preload requirements without a
-  concrete need.
-- Use AFTER triggers and persistent auxiliary tables; avoid external capture
-  dependencies. Keep cleanup callable through SQL. Scheduling is external and optional.
-  Do not add a launcher, internal worker, preload requirement or pg_cron dependency.
-- Keep the public API in `change_tracking` and restrict direct access to
-  `_change_tracking`. The underscore prefix does not provide access control.
-- For structural code exploration, use the codebase-memory skill. Index the
-  project if needed and check coverage for files you rely on.
+- Check the current branch and worktree. Preserve existing edits and local
+  results. Do not commit, push or switch branches unless asked.
+- Run builds, PostgreSQL commands, tests and benchmarks inside the project
+  container only. Check the target cluster before starting or stopping it.
+  Use disposable databases and remove only resources created by your run.
+- For structural code exploration, use the codebase-memory skill. Check index
+  coverage and read any missing sections directly.
 
-## Synchronization invariants
+## Where changes belong
 
-1. A committed transaction receives one version shared by every tracked table
-   it changed. Full or partial rollback must not leave ghost changes.
-2. A consumer that saves version V must see every change committed after its
-   snapshot in a later query, with a version greater than V. Do not treat a
-   standalone sequence, XID, transaction start time, or an LSN read in a
-   trigger as proof of commit order.
-3. Test two writer sessions on distinct keys and one reader, including the
-   case where A starts before B and B commits while A remains open. If the
-   design serializes writers, measure and document the lock.
-4. Consolidate by key relative to the consumer version. An INSERT followed by
-   UPDATE must appear as I to a consumer that has not seen the insert and U to
-   one that has. Define and test delete followed by reinsertion.
-5. The transactional locked counter is the reference version algorithm.
-   PRE_COMMIT callbacks require proof of ordering and atomicity before use.
+- [README](README.md) covers installation and getting started. Keep examples short.
+- [SQL usage](docs/usage.md) covers public commands, permissions and recovery.
+- [Architecture](docs/architecture.md) explains ordering, consolidation and retention.
+- [Logical decoding](experimental/logical/README.md) covers consumer setup and
+  recovery. Keep measurements in [benchmarks](experimental/logical/benchmarks.md).
 
-## Keys and permissions
+Write documentation in English. Update the relevant guide when behavior changes.
+Keep version 0.0.1 until a release is requested. Add upgrade tests when there
+is a real prior release to upgrade from.
 
-- Discover primary keys from the catalogs. Preserve order, types, modifiers,
-  and collation. Ignore INCLUDE columns. Avoid converting keys to text or JSON.
-  Reject tables without a primary key with a clear message.
-- Test simple and composite keys using text, numbers, UUIDs, and dates. Cover
-  partial composite-key changes, special SQL identifiers, and collisions with
-  control-column names.
-- Schema-qualify objects, quote identifiers, and parameterize values. In
-  privileged functions, set a trusted search_path and validate privileges on
-  the source table. Consider exposure of deleted keys and row-level security
-  policies.
-- Test TRUNCATE, primary-key changes, DROP, and re-enabling tracking.
-  Invalidate old synchronization checkpoints or reject unsupported operations
-  before they can produce incomplete results.
+## Correctness checks
 
-## Retention
+- A checkpoint must never skip a later commit. Give each tracked transaction
+  one version across tables. Rollback to a savepoint must discard only the
+  reverted changes. Preserve commit ordering if changing the trigger counter.
+- For logical decoding, persist events, version and WAL position atomically
+  before acknowledging the slot. Replay must be safe. Reject configurations
+  that could silently omit changes, including publication row filters.
+- Preserve primary key types, order, modifiers and collations. Exclude INCLUDE
+  columns. Consolidate changes relative to the caller's checkpoint.
+- Restrict access to `_change_tracking`. Check source privileges even for
+  deleted keys. Qualify objects, quote identifiers, bind values and use a
+  trusted `search_path` in privileged functions.
+- Start retention only after commit. Delete complete versions and advance the
+  minimum valid checkpoint atomically. Keep cleanup manual or externally
+  scheduled. Never advance a replication slot to clean up metadata.
 
-- Calculate a safe cutoff of committed versions. A long-running transaction
-  must receive the full retention period after it commits.
-- Clean up in batches. Remove metadata and advance the minimum valid version
-  atomically. Never expose a partially cleaned version as valid. Keep shared
-  transaction records while any table still needs them.
-- Test the exact cutoff, expired versions, cleanup concurrent with reads,
-  interruption between batches, and manual cleanup without a scheduler.
+## Validate the affected path
 
-## Validation
-
-Use PostgreSQL memory contexts with appropriate lifetimes. Verify the lifecycle
-of pass-by-reference Datum values and error handling. Measure memory use in a
-persistent connection with repeated operations, large batches, and rollbacks.
-
-Include regression and isolation coverage with each change. Run the available
-build, formatting, regression, isolation, cleanup, memory, and benchmark
-commands documented in README.md and record failures and gaps.
-
-## Development and testing conventions
-
-- Use the Dev Container, PGXS, clangd, bear, clang-format, `sql/`, `expected/`,
-  and load-test scripts. Avoid copying unrelated ID generation, epoch, or
-  preload configuration.
-- Include `postgres.h` first. Use `static` for file-local functions and the
-  `pgct_` prefix for C symbols shared across modules. Preserve project
-  formatting.
-- Add regression coverage with each change. For expected failures, verify
-  SQLSTATE and database effects. Use DETAIL and HINT when they guide a fix.
-  Review expected output before accepting it.
-- Use `specs/` and PGXS ISOLATION to interleave sessions explicitly. Check
-  returned keys and versions. Do not use sleeps to order transactions. Use
-  pgbench for load and validate the number of completed operations.
-- Automate memory tests in a diagnostic environment separate from the daily
-  container. Exercise batches, errors, and rollbacks on the same connection.
-  Fail automation on relevant diagnostics or server crashes. Preserve logs.
-- The repository has one initial version, 0.0.1. Do not invent older versions
-  to test migrations; add upgrade tests only when a real subsequent version
-  requires migration.
-- Run destructive tests only in a disposable database or cluster created by
-  the test suite. Do not commit unless asked. Document commands actually
-  validated in README.md.
+- **Extension** — Run `make`, `make install`, `make check-format` and
+  `make installcheck`. Pair SQL cases in `sql/` with reviewed output in
+  `expected/`. Check SQLSTATE and database effects for errors. Use `specs/`
+  for deterministic session ordering without sleeps.
+- **Consumer** — Run `make logical-consumer` and the relevant
+  [validation scripts](experimental/logical/README.md#validation-commands).
+  For checkpoint changes, test crashes on both sides of the apply commit.
+  The restart test requires its own disposable cluster.
+- **Memory** — Check memory context and pass-by-reference Datum lifetimes in
+  extension code. Use `make test-memory` with an instrumented server.
+  Test the standalone consumer separately.
+- **Performance** — Measure effective TPS including drain time. Check lag
+  over time, retained WAL, event counts and convergence before claiming a gain.
+- **Documentation** — Check relative links and run changed examples where
+  feasible. Report what you verified and any checks you skipped.

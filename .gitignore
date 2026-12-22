@@ -66,3 +66,4 @@ lib*dll.def
 lib*.pc
 
 .serena
+/experimental/logical/pgct_logical_consumer

@@ -1,10 +1,16 @@
-# SQL reference and synchronization example
+# Synchronizing a table with triggers
+
+This guide uses `enable()`. For `enable_logical()`, follow the [logical decoding
+guide](../experimental/logical/README.md) from the start. It uses a different
+initial snapshot and requires a running consumer.
 
 All public objects live in `change_tracking`. A **checkpoint** is the database
 version through which the destination has applied changes. Each consumer stores
 its own checkpoint.
 
-## Commands
+## SQL reference
+
+Prefix the names below with `change_tracking.` in SQL.
 
 | Call or view | Result | When to use it |
 | --- | --- | --- |
@@ -104,7 +110,7 @@ If it exceeds `latest`, check that you connected to the right database and
 that the checkpoint belongs to this installation. After disabling and
 re-enabling tracking, discover the new function and take a fresh copy.
 
-## Maintain or stop tracking
+## Retention and cleanup
 
 ```sql
 SELECT change_tracking.configure(change_retention => interval '7 days');
@@ -113,7 +119,21 @@ SELECT change_tracking.cleanup();
 
 Retention starts when cleanup first observes a committed version. A return
 value of zero can mean that the batch has just started aging. Run cleanup
-regularly in separate transactions. See [optional scheduling](../README.md#retention-and-cleanup).
+regularly in separate transactions. Cleanup removes tracking metadata only.
+It cannot remove the source rows.
+
+With [pg_cron](https://github.com/citusdata/pg_cron) configured, a superuser
+can schedule a batch in the target database.
+
+```sql
+SELECT cron.schedule('pgct-cleanup', '*/30 * * * *',
+                     'SELECT change_tracking.cleanup(1000)');
+```
+
+This schedule removes at most 48,000 versions a day. Adjust the frequency or
+batch size to keep up with the number of transactions that change tracked rows.
+
+## Stop tracking
 
 To discard the demo's tracking metadata, run the following as the table owner.
 

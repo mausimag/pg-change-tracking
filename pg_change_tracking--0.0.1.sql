@@ -48,6 +48,46 @@ CREATE TABLE _change_tracking.key_columns (
     PRIMARY KEY (tracking_id, position)
 );
 
+CREATE TABLE _change_tracking.logical_relations (
+    tracking_id bigint PRIMARY KEY REFERENCES _change_tracking.relations
+        ON DELETE CASCADE
+);
+
+CREATE TABLE _change_tracking.logical_columns (
+    tracking_id bigint NOT NULL REFERENCES _change_tracking.relations
+        ON DELETE CASCADE,
+    position smallint NOT NULL,
+    attnum smallint NOT NULL,
+    column_name name NOT NULL,
+    type_oid oid NOT NULL,
+    type_mod integer NOT NULL,
+    collation_oid oid NOT NULL,
+    is_key boolean NOT NULL,
+    PRIMARY KEY (tracking_id, position)
+);
+
+CREATE TABLE _change_tracking.logical_state (
+    singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+    generation uuid NOT NULL,
+    system_identifier bigint NOT NULL,
+    database_oid oid NOT NULL,
+    database_name text NOT NULL,
+    slot_name text NOT NULL,
+    publication_name text NOT NULL,
+    plugin name NOT NULL,
+    consistent_point pg_lsn NOT NULL,
+    initial_version bigint NOT NULL,
+    last_applied_version bigint NOT NULL,
+    last_applied_commit_lsn pg_lsn NOT NULL,
+    last_applied_end_lsn pg_lsn NOT NULL,
+    applied_transactions bigint NOT NULL DEFAULT 0,
+    applied_events bigint NOT NULL DEFAULT 0,
+    status text NOT NULL CHECK (status IN ('ready', 'invalid')),
+    invalid_reason text,
+    updated_at timestamptz NOT NULL DEFAULT pg_catalog.clock_timestamp(),
+    CHECK (last_applied_end_lsn >= last_applied_commit_lsn)
+);
+
 REVOKE ALL ON ALL TABLES IN SCHEMA _change_tracking FROM PUBLIC;
 
 CREATE VIEW change_tracking.tracked_relations AS
@@ -98,6 +138,13 @@ SET search_path = pg_catalog, pg_temp;
 CREATE FUNCTION change_tracking.enable(relation regclass)
 RETURNS void
 AS 'MODULE_PATHNAME', 'pgct_enable'
+LANGUAGE C
+SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp;
+
+CREATE FUNCTION change_tracking.enable_logical(relation regclass)
+RETURNS void
+AS 'MODULE_PATHNAME', 'pgct_enable_logical'
 LANGUAGE C
 SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp;

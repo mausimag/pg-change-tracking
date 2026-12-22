@@ -1,96 +1,93 @@
 # Architecture
 
-For commands and examples, see the [SQL reference](usage.md).
+A checkpoint answers one question for a destination. Which changes has it
+already applied? Each destination saves its own version. The extension assigns
+one version to all tracked changes in a source transaction.
 
-This document describes the current design and its operational limits. The
-extension records keys and operations, not complete row histories.
+## Capture
 
-## Capture and versions
+Choose one path for a table. Both paths write the same kind of change record.
 
-`enable()` requires an ordinary permanent table with a primary key. It creates
-an AFTER ROW trigger, a table of change metadata and a typed function for
-reading that table's changes. The key columns retain their PostgreSQL types,
-order and collation. Composite keys are supported. An update to a primary key
-records a delete for the old key and an insert for the new key.
+```mermaid
+flowchart TD
+    W["INSERT, UPDATE or DELETE"] --> T["AFTER ROW trigger"]
+    T --> S["Source commit publishes rows and changes"]
+    W --> C["Source commit writes WAL"]
+    C --> L["Logical slot and pgoutput"]
+    L --> E["External consumer commits a batch"]
+    S --> M["Change records and visible version"]
+    E --> M
+    M --> R["Read changes since checkpoint"]
+    R --> D["Apply batch and save checkpoint"]
+```
 
-All changes captured by one transaction share a database-wide version. On its
-first captured write, the transaction increments a counter stored in a row in
-`_change_tracking.state`. PostgreSQL holds the row lock until commit or
-rollback. Consequently, a second writer of any tracked table must wait for the
-first writer, even when they modify different tables. Long transactions and
-cleanup can increase write latency. Deadlocks and serialization failures remain
-possible, so applications should retry transactions when appropriate.
+### Triggers
 
-The counter update and change records participate in the source transaction.
-Rollback removes both. A sequence alone cannot safely assign checkpoints because
-sequence allocation and transaction commit can happen in different orders.
-Savepoint callbacks track which subtransaction owns a version allocation.
+The first tracked write updates a counter in `_change_tracking.state`.
+PostgreSQL holds the row lock until commit or rollback. Other tracked writers
+wait, even on unrelated tables. Long transactions and cleanup can extend that
+wait. Applications may need to retry deadlocks or serialization failures.
 
-`current_version()` returns the latest visible committed version. A consumer
-using one `REPEATABLE READ READ ONLY` snapshot obtains a checkpoint and reads
-changes against that same snapshot. It applies all the changes before saving
-the checkpoint at the destination. A retry can repeat a batch, so destination
-operations should be idempotent.
+Why serialize writers? Suppose a sequence gives Alice version 41 and Bob
+version 42. Bob commits first. A reader saves 42 before Alice commits and
+will never ask for 41 again. The lock prevents that gap. Rollback also undoes
+the counter update. Savepoint callbacks track which subtransaction allocated
+the version.
+
+### Logical decoding (experimental)
+
+A publication selects the source tables. A persistent replication slot keeps
+the write-ahead log (WAL) needed by the external consumer. The consumer reads
+committed transactions in order and stores their changes in batches. Source
+writers never take the tracking counter lock on this path.
+
+The consumer commits the change records, visible version and WAL position
+together before acknowledging the slot. The WAL position (LSN) tells the
+consumer where to resume. Applications save the **version** returned by
+`current_version()`. A source commit can be newer than that version, so a
+join may already show a later value.
+
+A stopped consumer can cause WAL to accumulate. Losing the slot can require
+a new full load. [Setup and recovery](../experimental/logical/README.md)
+are separate from the trigger workflow.
 
 ## Reading changes
 
-`tracked_relations` maps a tracked table to its generated `changes_<id>`
-function. The function returns the original key columns, `change_version` and
-`change_operation`. It consolidates events newer than the supplied checkpoint.
+Each tracked table has a private `_change_tracking.track_<id>` table and a
+public `change_tracking.changes_<id>(checkpoint)` function. Primary keys keep
+their column order, types and collations. Changing a key records a delete
+for the old key and an insert for the new one.
+
+The function combines events **after** the checkpoint and returns the latest
+version for each affected key. The same history can yield different answers
+for two destinations.
 
 | Events since checkpoint | Result |
-| --- | --- |
+|---|---|
 | Insert, then update | I |
 | Update, then delete | D |
 | Insert, then delete | No row |
 | Delete, then insert | U |
 
-A consumer that has already observed the insert sees a later update as U.
-A consumer that has already observed a delete sees a later insert as I. The
-returned version is the latest version for that key. A LEFT JOIN to the source
-table retains deleted keys while returning NULL for their current values.
+For example, a destination that already copied the insert sees only the later
+update. A destination that missed both sees an insert. See the [SQL example](usage.md#try-it-in-psql).
 
-`min_valid_version(table)` identifies the oldest checkpoint that can be used
-for that activation. A generated function rejects checkpoints outside the valid
-range. Disabling and re-enabling tracking creates a new activation and requires
-a fresh full load. A fresh extension installation also invalidates earlier
-checkpoints.
+## Retention
 
-## Retention and cleanup
+Cleanup locks the counter and removes complete versions across all tables.
+It advances the oldest valid checkpoint in the same transaction. Readers
+already using an older snapshot still see the corresponding records and
+boundary. An expired checkpoint requires a [fresh copy](usage.md#recover-from-an-invalid-checkpoint).
 
-`configure()` sets a database-wide retention interval, initially two days.
-`cleanup(max_versions)` removes up to that many complete versions across all
-tracked tables and advances the minimum valid version in the same transaction.
-The original data is untouched. Readers with an older snapshot see the older
-metadata and boundary through MVCC.
+Metadata retention and slot retention are independent. Running
+`change_tracking.cleanup()` cannot release WAL held by a stalled slot.
 
-The first cleanup transaction that sees a committed version records the
-observation time. Retention is measured from that time, so a version may be
-kept longer than configured. The cleanup transaction does not start the clock
-for its own uncommitted writes. Forcing deferred constraints to run early does
-not alter the retention clock.
+## Table restrictions
 
-Cleanup takes the state-row lock also used by writers. Use bounded calls in
-separate transactions and schedule enough batches to keep up with the write
-rate. Cleanup is manual or externally scheduled. The extension does not start
-workers or require pg_cron.
+Use permanent, ordinary tables with a primary key. Partitioned tables, row-level
+security and key columns named `change_version` or `change_operation` are
+unsupported. Disable tracking before changing a table's identity or primary key.
 
-## Permissions and unsupported operations
-
-`_change_tracking` stores internal metadata with restricted access. The public
-schema is `change_tracking`. Administrative configuration and cleanup require
-superuser privileges. Reading changes is subject to authorization on the source
-table. Deleted keys can reveal information even after the source rows disappear.
-Tables with row-level security are rejected.
-
-TRUNCATE and incompatible DDL on tracked tables are rejected. Disable tracking
-before changing the table identity or primary key. Partitioned tables and
-primary-key columns named `change_version` or `change_operation` are currently
-unsupported. `DROP EXTENSION` removes tracking objects while retaining source
-tables.
-
-## Tests
-
-`make installcheck` runs SQL regression tests and the specs in `specs/`. The
-specs control the order of operations in multiple sessions to exercise writer
-serialization, rollback, same-key updates and cleanup with a concurrent reader.
+Trigger capture rejects `TRUNCATE` and incompatible DDL. The logical consumer
+can detect them after commit and invalidate synchronization. Dropping the
+extension removes tracking objects and leaves the source tables intact.

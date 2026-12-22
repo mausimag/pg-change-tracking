@@ -29,6 +29,7 @@
 PG_MODULE_MAGIC;
 
 PG_FUNCTION_INFO_V1(pgct_enable);
+PG_FUNCTION_INFO_V1(pgct_enable_logical);
 PG_FUNCTION_INFO_V1(pgct_disable);
 PG_FUNCTION_INFO_V1(pgct_capture);
 PG_FUNCTION_INFO_V1(pgct_current_version);
@@ -41,6 +42,7 @@ PG_FUNCTION_INFO_V1(pgct_protect_ddl);
 PG_FUNCTION_INFO_V1(pgct_on_ddl_start);
 
 Datum pgct_enable(PG_FUNCTION_ARGS);
+Datum pgct_enable_logical(PG_FUNCTION_ARGS);
 Datum pgct_disable(PG_FUNCTION_ARGS);
 Datum pgct_capture(PG_FUNCTION_ARGS);
 Datum pgct_current_version(PG_FUNCTION_ARGS);
@@ -102,6 +104,7 @@ static Oid pgct_find_regprocedure_oid(const char *signature);
 static Oid pgct_find_regtype_oid(const char *name);
 static bool pgct_is_extension_member(Oid classid, Oid objid);
 static void pgct_drop_tracking_objects(const char *function_name);
+static void pgct_enable_internal(Oid relid, bool logical);
 static void pgct_create_typed_objects(Oid relid, PgctKeyColumn *cols, int ncols,
                                       const char *aux_table,
                                       const char *order_column,
@@ -866,6 +869,12 @@ static void pgct_check_ddl_invariants(void)
         "IS NOT NULL "
         "AND pg_catalog.to_regclass('_change_tracking.state') IS NOT NULL "
         "AND pg_catalog.to_regclass('_change_tracking.versions') IS NOT NULL "
+        "AND pg_catalog.to_regclass('_change_tracking.logical_relations') "
+        "IS NOT NULL "
+        "AND pg_catalog.to_regclass('_change_tracking.logical_columns') "
+        "IS NOT NULL "
+        "AND pg_catalog.to_regclass('_change_tracking.logical_state') "
+        "IS NOT NULL "
         "AND pg_catalog.to_regprocedure('_change_tracking.capture()') "
         "IS NOT NULL "
         "AND pg_catalog.to_regprocedure('_change_tracking.no_truncate()') "
@@ -939,7 +948,7 @@ static void pgct_check_ddl_invariants(void)
         "WHERE ac.relname = r.aux_table "
         "AND ac.relnamespace = '_change_tracking'::regnamespace) "
         "THEN 'internal auxiliary table is missing' "
-        "WHEN NOT EXISTS ("
+        "WHEN lr.tracking_id IS NULL AND NOT EXISTS ("
         "SELECT 1 FROM pg_catalog.pg_trigger t "
         "WHERE t.tgrelid = r.relid AND t.tgname = '_pgct_capture' "
         "AND t.tgenabled = 'O' AND t.tgfoid = ("
@@ -948,7 +957,7 @@ static void pgct_check_ddl_invariants(void)
         "WHERE pn.nspname = '_change_tracking' AND p.proname = 'capture' "
         "AND p.pronargs = 0)) "
         "THEN 'capture trigger is missing or disabled' "
-        "WHEN NOT EXISTS ("
+        "WHEN lr.tracking_id IS NULL AND NOT EXISTS ("
         "SELECT 1 FROM pg_catalog.pg_trigger t "
         "WHERE t.tgrelid = r.relid AND t.tgname = '_pgct_no_truncate' "
         "AND t.tgenabled = 'O' AND t.tgfoid = ("
@@ -971,6 +980,8 @@ static void pgct_check_ddl_invariants(void)
         "THEN 'typed row type is missing' "
         "ELSE NULL END AS reason "
         "FROM _change_tracking.relations r "
+        "LEFT JOIN _change_tracking.logical_relations lr "
+        "ON lr.tracking_id = r.tracking_id "
         "LEFT JOIN pg_catalog.pg_class c ON c.oid = r.relid "
         "LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
         "ORDER BY r.tracking_id",
@@ -1169,7 +1180,26 @@ Datum pgct_on_ddl_start(PG_FUNCTION_ARGS)
 
 Datum pgct_enable(PG_FUNCTION_ARGS)
 {
-    Oid relid;
+    if (PG_ARGISNULL(0))
+        ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+                        errmsg("relation cannot be null")));
+
+    pgct_enable_internal(PG_GETARG_OID(0), false);
+    PG_RETURN_VOID();
+}
+
+Datum pgct_enable_logical(PG_FUNCTION_ARGS)
+{
+    if (PG_ARGISNULL(0))
+        ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+                        errmsg("relation cannot be null")));
+
+    pgct_enable_internal(PG_GETARG_OID(0), true);
+    PG_RETURN_VOID();
+}
+
+static void pgct_enable_internal(Oid relid, bool logical)
+{
     Relation rel;
     char *relname;
     char *nspname;
@@ -1188,11 +1218,6 @@ Datum pgct_enable(PG_FUNCTION_ARGS)
     StringInfoData ddl;
     char *trigger_sql;
 
-    if (PG_ARGISNULL(0))
-        ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
-                        errmsg("relation cannot be null")));
-
-    relid = PG_GETARG_OID(0);
     rel = try_relation_open(relid, AccessShareLock);
     if (rel == NULL)
         ereport(ERROR, (errcode(ERRCODE_UNDEFINED_TABLE),
@@ -1426,25 +1451,65 @@ Datum pgct_enable(PG_FUNCTION_ARGS)
     pgct_create_typed_objects(relid, cols, ncols, aux_table, order_column,
                               change_function);
 
-    trigger_sql = psprintf(
-        "CREATE TRIGGER _pgct_capture AFTER INSERT OR UPDATE OR DELETE ON %s "
-        "FOR EACH ROW EXECUTE FUNCTION _change_tracking.capture()",
-        qualified_rel);
-    rc = SPI_execute(trigger_sql, false, 0);
-    if (rc != SPI_OK_UTILITY)
-        elog(ERROR, "could not create change tracking trigger");
+    if (logical)
+    {
+        argtypes[0] = INT8OID;
+        values[0] = Int64GetDatum(tracking_id);
+        rc = SPI_execute_with_args(
+            "INSERT INTO _change_tracking.logical_relations (tracking_id) "
+            "VALUES ($1)",
+            1, argtypes, values, NULL, false, 0);
+        if (rc != SPI_OK_INSERT)
+            elog(ERROR, "could not register logical tracked relation");
 
-    trigger_sql = psprintf(
-        "CREATE TRIGGER _pgct_no_truncate BEFORE TRUNCATE ON %s "
-        "FOR EACH STATEMENT EXECUTE FUNCTION _change_tracking.no_truncate()",
-        qualified_rel);
-    rc = SPI_execute(trigger_sql, false, 0);
-    if (rc != SPI_OK_UTILITY)
-        elog(ERROR, "could not create truncate protection trigger");
+        {
+            Oid ins_types[2] = {INT8OID, OIDOID};
+            Datum ins_values[2];
+
+            ins_values[0] = Int64GetDatum(tracking_id);
+            ins_values[1] = ObjectIdGetDatum(relid);
+            rc = SPI_execute_with_args(
+                "INSERT INTO _change_tracking.logical_columns "
+                "(tracking_id, position, attnum, column_name, type_oid, "
+                "type_mod, collation_oid, is_key) "
+                "SELECT $1, "
+                "(row_number() OVER (ORDER BY a.attnum))::smallint, "
+                "a.attnum, a.attname, a.atttypid, a.atttypmod, "
+                "a.attcollation, "
+                "EXISTS (SELECT 1 FROM _change_tracking.key_columns kc "
+                "WHERE kc.tracking_id = $1 AND kc.attnum = a.attnum) "
+                "FROM pg_catalog.pg_attribute a "
+                "WHERE a.attrelid = $2 AND a.attnum > 0 "
+                "AND NOT a.attisdropped AND a.attgenerated = '' "
+                "ORDER BY a.attnum",
+                2, ins_types, ins_values, NULL, false, 0);
+            if (rc != SPI_OK_INSERT)
+                elog(ERROR, "could not register logical relation columns");
+        }
+    }
+    else
+    {
+        trigger_sql =
+            psprintf("CREATE TRIGGER _pgct_capture AFTER INSERT OR UPDATE OR "
+                     "DELETE ON %s "
+                     "FOR EACH ROW EXECUTE FUNCTION _change_tracking.capture()",
+                     qualified_rel);
+        rc = SPI_execute(trigger_sql, false, 0);
+        if (rc != SPI_OK_UTILITY)
+            elog(ERROR, "could not create change tracking trigger");
+
+        trigger_sql =
+            psprintf("CREATE TRIGGER _pgct_no_truncate BEFORE TRUNCATE ON %s "
+                     "FOR EACH STATEMENT EXECUTE FUNCTION "
+                     "_change_tracking.no_truncate()",
+                     qualified_rel);
+        rc = SPI_execute(trigger_sql, false, 0);
+        if (rc != SPI_OK_UTILITY)
+            elog(ERROR, "could not create truncate protection trigger");
+    }
 
     pgct_internal_ddl_depth--;
     SPI_finish();
-    PG_RETURN_VOID();
 }
 
 Datum pgct_disable(PG_FUNCTION_ARGS)
@@ -1518,12 +1583,13 @@ Datum pgct_disable(PG_FUNCTION_ARGS)
         change_function = pstrdup(value);
     }
 
-    sql = psprintf("DROP TRIGGER _pgct_capture ON %s", qualified_rel);
+    sql = psprintf("DROP TRIGGER IF EXISTS _pgct_capture ON %s", qualified_rel);
     rc = SPI_execute(sql, false, 0);
     if (rc != SPI_OK_UTILITY)
         elog(ERROR, "could not drop change tracking trigger");
 
-    sql = psprintf("DROP TRIGGER _pgct_no_truncate ON %s", qualified_rel);
+    sql = psprintf("DROP TRIGGER IF EXISTS _pgct_no_truncate ON %s",
+                   qualified_rel);
     rc = SPI_execute(sql, false, 0);
     if (rc != SPI_OK_UTILITY)
         elog(ERROR, "could not drop truncate protection trigger");
