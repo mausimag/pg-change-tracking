@@ -1,0 +1,26 @@
+{
+  "name": "pg_change_tracking",
+  "abstract": "Track changed primary keys for incremental synchronization",
+  "version": "0.0.1",
+  "maintainer": ["mausimag <me@mausimag.com>"],
+  "license": {"PostgreSQL": "https://www.postgresql.org/about/licence/"},
+  "prereqs": {"runtime": {"requires": {"PostgreSQL": "18.0.0"}}},
+  "provides": {
+    "pg_change_tracking": {
+      "file": "pg_change_tracking--0.0.1.sql",
+      "version": "0.0.1",
+      "docfile": "README.md",
+      "abstract": "Track changed primary keys for incremental synchronization"
+    }
+  },
+  "resources": {
+    "repository": {
+      "type": "git",
+      "url": "https://github.com/mausimag/pg-change-tracking.git",
+      "web": "https://github.com/mausimag/pg-change-tracking"
+    },
+    "bugtracker": {"web": "https://github.com/mausimag/pg-change-tracking/issues"}
+  },
+  "tags": ["postgres", "postgresql", "postgresql-extension", "change-tracking", "logical-decoding", "incremental-sync", "cdc", "replication"],
+  "meta-spec": {"version": "1.0.0", "url": "https://pgxn.org/meta/spec.txt"}
+}

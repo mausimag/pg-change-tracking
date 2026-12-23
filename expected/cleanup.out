@@ -77,10 +77,15 @@ SELECT change_retention FROM _change_tracking.state;
  @ 2 days
 (1 row)
 
-INSERT INTO public.cleanup_t VALUES (1, 'a');
-UPDATE public.cleanup_t SET v = 'a2' WHERE id = 1;
-UPDATE public.cleanup_t SET v = 'a3' WHERE id = 1;
-UPDATE public.cleanup_t SET v = 'a4' WHERE id = 1;
+BEGIN;
+INSERT INTO public.cleanup_t VALUES (1, 'a4');
+INSERT INTO _change_tracking.versions (version)
+VALUES (2), (3), (4), (5);
+UPDATE _change_tracking.state SET last_version = 5;
+INSERT INTO _change_tracking.track_1
+    (id, change_version, change_operation, _pgct_order)
+VALUES (1, 2, 'I', 1), (1, 3, 'U', 1), (1, 4, 'U', 1), (1, 5, 'U', 1);
+COMMIT;
 SELECT change_tracking.current_version() AS initial_version;
  initial_version 
 -----------------
@@ -218,6 +223,11 @@ SELECT change_tracking.cleanup(10) AS no_more_eligible;
 
 BEGIN;
 INSERT INTO public.cleanup_t VALUES (3, 'long');
+INSERT INTO _change_tracking.versions (version) VALUES (6);
+UPDATE _change_tracking.state SET last_version = 6;
+INSERT INTO _change_tracking.track_1
+    (id, change_version, change_operation, _pgct_order)
+VALUES (3, 6, 'I', 1);
 SELECT count(*) AS pending_commit_time
 FROM _change_tracking.versions
 WHERE version = 6 AND committed_at IS NULL;
@@ -278,8 +288,15 @@ ORDER BY id;
   3 |              6 | I
 (1 row)
 
+BEGIN;
 INSERT INTO public.cleanup_t VALUES (4, 'four');
 INSERT INTO public.cleanup_t VALUES (5, 'five');
+INSERT INTO _change_tracking.versions (version) VALUES (7), (8);
+UPDATE _change_tracking.state SET last_version = 8;
+INSERT INTO _change_tracking.track_1
+    (id, change_version, change_operation, _pgct_order)
+VALUES (4, 7, 'I', 1), (5, 8, 'I', 1);
+COMMIT;
 SELECT change_tracking.current_version() AS version_before_failure;
  version_before_failure 
 ------------------------
@@ -417,7 +434,14 @@ SELECT count(*) AS source_rows_after_cleanup FROM public.cleanup_t;
                          4
 (1 row)
 
+BEGIN;
 INSERT INTO public.cleanup_t VALUES (6, 'after-cleanup');
+INSERT INTO _change_tracking.versions (version) VALUES (9);
+UPDATE _change_tracking.state SET last_version = 9;
+INSERT INTO _change_tracking.track_1
+    (id, change_version, change_operation, _pgct_order)
+VALUES (6, 9, 'I', 1);
+COMMIT;
 SELECT change_tracking.current_version() AS version_after_new_change;
  version_after_new_change 
 --------------------------

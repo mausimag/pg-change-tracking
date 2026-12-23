@@ -48,12 +48,7 @@ CREATE TABLE _change_tracking.key_columns (
     PRIMARY KEY (tracking_id, position)
 );
 
-CREATE TABLE _change_tracking.logical_relations (
-    tracking_id bigint PRIMARY KEY REFERENCES _change_tracking.relations
-        ON DELETE CASCADE
-);
-
-CREATE TABLE _change_tracking.logical_columns (
+CREATE TABLE _change_tracking.relation_columns (
     tracking_id bigint NOT NULL REFERENCES _change_tracking.relations
         ON DELETE CASCADE,
     position smallint NOT NULL,
@@ -66,7 +61,7 @@ CREATE TABLE _change_tracking.logical_columns (
     PRIMARY KEY (tracking_id, position)
 );
 
-CREATE TABLE _change_tracking.logical_state (
+CREATE TABLE _change_tracking.consumer_state (
     singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
     generation uuid NOT NULL,
     system_identifier bigint NOT NULL,
@@ -98,20 +93,6 @@ FROM _change_tracking.relations r;
 
 GRANT SELECT ON change_tracking.tracked_relations TO PUBLIC;
 
-CREATE FUNCTION _change_tracking.capture()
-RETURNS trigger
-AS 'MODULE_PATHNAME', 'pgct_capture'
-LANGUAGE C
-SECURITY DEFINER
-SET search_path = pg_catalog, pg_temp;
-
-CREATE FUNCTION _change_tracking.no_truncate()
-RETURNS trigger
-AS 'MODULE_PATHNAME', 'pgct_no_truncate'
-LANGUAGE C
-SECURITY DEFINER
-SET search_path = pg_catalog, pg_temp;
-
 CREATE FUNCTION _change_tracking.validate_read(relation_oid oid,
                                                 since_version bigint)
 RETURNS void
@@ -128,9 +109,9 @@ LANGUAGE C
 SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp;
 
-CREATE FUNCTION _change_tracking.on_ddl_start()
+CREATE FUNCTION _change_tracking.protect_publication()
 RETURNS event_trigger
-AS 'MODULE_PATHNAME', 'pgct_on_ddl_start'
+AS 'MODULE_PATHNAME', 'pgct_protect_publication'
 LANGUAGE C
 SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp;
@@ -138,13 +119,6 @@ SET search_path = pg_catalog, pg_temp;
 CREATE FUNCTION change_tracking.enable(relation regclass)
 RETURNS void
 AS 'MODULE_PATHNAME', 'pgct_enable'
-LANGUAGE C
-SECURITY DEFINER
-SET search_path = pg_catalog, pg_temp;
-
-CREATE FUNCTION change_tracking.enable_logical(relation regclass)
-RETURNS void
-AS 'MODULE_PATHNAME', 'pgct_enable_logical'
 LANGUAGE C
 SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp;
@@ -190,6 +164,6 @@ CREATE EVENT TRIGGER pgct_protect_ddl
 ON ddl_command_end
 EXECUTE FUNCTION _change_tracking.protect_ddl();
 
-CREATE EVENT TRIGGER pgct_on_ddl_start
+CREATE EVENT TRIGGER pgct_protect_publication
 ON ddl_command_start
-EXECUTE FUNCTION _change_tracking.on_ddl_start();
+EXECUTE FUNCTION _change_tracking.protect_publication();

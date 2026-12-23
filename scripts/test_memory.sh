@@ -58,12 +58,18 @@ make PG_CONFIG="$pg_config" PG_CFLAGS="$san_flags" PG_LDFLAGS="$san_ldflags" \
     install >/dev/null
 
 check_instrumented "$PWD/pg_change_tracking.so"
+check_instrumented "$PWD/pgct_consumer"
 
 mkdir -p "$log_dir"
 client_log="$log_dir/memory-client.log"
 server_log="$log_dir/memory-server.log"
+consumer_log="$log_dir/consumer-memory.log"
+consumer_results="$log_dir/consumer-memory"
+rm -rf "$consumer_results"
+mkdir -p "$consumer_results"
 : > "$client_log"
 : > "$server_log"
+: > "$consumer_log"
 
 base=$(mktemp -d /tmp/pgct-memory.XXXXXX)
 socket_dir="$base/socket"
@@ -101,6 +107,9 @@ listen_addresses = ''
 unix_socket_directories = '$socket_dir'
 port = $port
 logging_collector = off
+wal_level = logical
+max_replication_slots = 4
+max_wal_senders = 4
 EOF
 
 "${run_as[@]}" "$bindir/pg_ctl" -D "$base/data" -l "$base/server.log" \
@@ -112,17 +121,31 @@ EOF
 
 if ! "$bindir/pg_isready" -h "$socket_dir" -p "$port" -U postgres \
     >/dev/null 2>&1; then
-    fail "PostgreSQL server is not alive after the memory test"
+    fail "PostgreSQL server is not alive after the extension memory test"
 fi
 
-if grep -E -n \
-    'AddressSanitizer|UndefinedBehaviorSanitizer|runtime error:|SUMMARY: (Address|Undefined)Sanitizer|SEGV on unknown|segmentation fault|server process .* was terminated by signal|terminating any other active server processes|database system is in recovery mode|PANIC:' \
-    "$client_log" "$server_log" >/dev/null 2>&1; then
+PATH="$bindir:$PATH" PGHOST="$socket_dir" PGPORT="$port" PGUSER=postgres \
+    CONSUMER="$PWD/pgct_consumer" PGCT_RESULTS_DIR="$consumer_results" \
+    "$PWD/tests/idle_memory.sh" 2>&1 | tee "$consumer_log"
+idle_rc=${PIPESTATUS[0]}
+if [ "$idle_rc" -ne 0 ]; then
+    fail "consumer memory test failed; logs preserved in $log_dir"
+fi
+
+if ! "$bindir/pg_isready" -h "$socket_dir" -p "$port" -U postgres \
+    >/dev/null 2>&1; then
+    fail "PostgreSQL server is not alive after the consumer memory test"
+fi
+
+diagnostics='AddressSanitizer|UndefinedBehaviorSanitizer|runtime error:|SUMMARY: (Address|Undefined)Sanitizer|SEGV on unknown|segmentation fault|server process .* was terminated by signal|terminating any other active server processes|database system is in recovery mode|PANIC:'
+if grep -E -n "$diagnostics" \
+    "$client_log" "$server_log" "$consumer_log" \
+    "$consumer_results"/*.log >/dev/null 2>&1; then
     echo "memory test: sanitizer or server diagnostic found:" >&2
-    grep -E -n \
-        'AddressSanitizer|UndefinedBehaviorSanitizer|runtime error:|SUMMARY: (Address|Undefined)Sanitizer|SEGV on unknown|segmentation fault|server process .* was terminated by signal|terminating any other active server processes|database system is in recovery mode|PANIC:' \
-        "$client_log" "$server_log" >&2 || true
+    grep -E -n "$diagnostics" \
+        "$client_log" "$server_log" "$consumer_log" \
+        "$consumer_results"/*.log >&2 || true
     fail "diagnostics detected; logs preserved in $log_dir"
 fi
 
-echo "Memory test passed; client log: $client_log; server log: $server_log"
+echo "Memory test passed; client log: $client_log; server log: $server_log; consumer log: $consumer_log"

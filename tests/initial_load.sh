@@ -3,9 +3,9 @@ set -euo pipefail
 
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-DB="${PGCT_LOAD_DB:-pgct_exp2_initial_load}"
-SLOT="${PGCT_LOAD_SLOT:-pgct_exp2_load_slot}"
-PUB="${PGCT_LOAD_PUB:-pgct_exp2_load_pub}"
+DB="${PGCT_LOAD_DB:-pgct_test_initial_load}"
+SLOT="${PGCT_LOAD_SLOT:-pgct_test_load_slot}"
+PUB="${PGCT_LOAD_PUB:-pgct_test_load_pub}"
 RESULTS_DIR="${PGCT_RESULTS_DIR:-/results/initial-load-$(date -u +%Y%m%dT%H%M%SZ)-$$}"
 mkdir -p "$RESULTS_DIR"
 CONSUMER_LOG="$RESULTS_DIR/consumer.log"
@@ -64,21 +64,26 @@ CREATE TABLE public.comp_replica (
     PRIMARY KEY (k, d)
 );
 CREATE TABLE public.barrier (id integer PRIMARY KEY, v integer);
+CREATE TABLE public.extra (id integer PRIMARY KEY);
 INSERT INTO public.items SELECT g, 'init' || g FROM generate_series(1, 20) AS g;
 INSERT INTO public.comp VALUES
     ('a', '2026-01-01', 'x'),
     ('b', '2026-01-02', 'y');
+INSERT INTO public.items_replica VALUES (1, 'stale'), (999, 'obsolete');
+INSERT INTO public.comp_replica VALUES ('z', '2000-01-01', 'obsolete');
 INSERT INTO public.barrier VALUES (1, 0);
-SELECT change_tracking.enable_logical('public.items');
-SELECT change_tracking.enable_logical('public.comp');
-SELECT change_tracking.enable_logical('public.barrier');
-CREATE PUBLICATION pgct_exp2_load_pub
+SELECT change_tracking.enable('public.items');
+SELECT change_tracking.enable('public.comp');
+SELECT change_tracking.enable('public.barrier');
+CREATE PUBLICATION pgct_test_load_pub
     FOR TABLE public.items, public.comp, public.barrier;
 SQL
 
 LOAD_SQL="$TMP/load.sql"
 cat > "$LOAD_SQL" <<'SQL'
 SELECT pg_sleep(2);
+DELETE FROM public.items_replica;
+DELETE FROM public.comp_replica;
 INSERT INTO public.items_replica SELECT * FROM public.items;
 INSERT INTO public.comp_replica SELECT * FROM public.comp;
 SQL
@@ -99,6 +104,14 @@ for i in $(seq 1 200); do
     sleep 0.01
 done
 
+ENABLE_LOG="$TMP/enable-during-bootstrap.log"
+set +e
+timeout 30 psql -X -q -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -At -d "$DB" \
+    -c "SELECT change_tracking.enable('public.extra')" \
+    > "$ENABLE_LOG" 2>&1 &
+ENABLE_PID=$!
+set -e
+
 pq >/dev/null <<SQL
 BEGIN;
 INSERT INTO public.items VALUES (50, 'during_load');
@@ -114,6 +127,21 @@ grep -q "bootstrap complete" "$RESULTS_DIR/bootstrap.log" ||
     { cat "$RESULTS_DIR/bootstrap.log"; fail "bootstrap failed"; }
 echo "ok - bootstrap completed after concurrent write"
 
+set +e
+wait "$ENABLE_PID"
+ENABLE_RC=$?
+set -e
+if [ "$ENABLE_RC" -eq 0 ] || [ "$ENABLE_RC" -eq 124 ] ||
+   ! grep -q "ERROR:  55000: cannot change tracked relations while another change tracking administrative operation is in progress" "$ENABLE_LOG"; then
+    cat "$ENABLE_LOG"
+    fail "concurrent enable was not rejected with SQLSTATE 55000"
+fi
+echo "ok - concurrent enable rejected after bootstrap"
+assert_eq "racing enable left extra unregistered" "0" \
+    "$(pq -c "SELECT count(*) FROM change_tracking.tracked_relations WHERE relation = 'public.extra'::regclass")"
+assert_eq "racing enable left version unchanged" "3|3" \
+    "$(pq -c "SELECT last_version || '|' || change_tracking.current_version() FROM _change_tracking.state")"
+
 assert_eq "snapshot replica excludes concurrent insert" "0" \
     "$(pq -c "SELECT count(*) FROM public.items_replica WHERE id=50")"
 assert_eq "source contains concurrent insert" "1" \
@@ -122,8 +150,14 @@ assert_eq "snapshot replica excludes concurrent update" "x" \
     "$(pq -c "SELECT v FROM public.comp_replica WHERE k='a' AND d='2026-01-01'")"
 assert_eq "source contains concurrent update" "during_load" \
     "$(pq -c "SELECT v FROM public.comp WHERE k='a' AND d='2026-01-01'")"
+assert_eq "snapshot replica replaced existing key" "init1" \
+    "$(pq -c "SELECT v FROM public.items_replica WHERE id=1")"
+assert_eq "snapshot replica removed obsolete key" "0" \
+    "$(pq -c "SELECT count(*) FROM public.items_replica WHERE id=999")"
+assert_eq "comp replica removed obsolete key" "0" \
+    "$(pq -c "SELECT count(*) FROM public.comp_replica WHERE k='z'")"
 
-CP0=$(pq -c "SELECT last_applied_version FROM _change_tracking.logical_state")
+CP0=$(pq -c "SELECT last_applied_version FROM _change_tracking.consumer_state")
 ITEMS_FN=$(pq -c "SELECT change_function FROM change_tracking.tracked_relations WHERE relation='public.items'::regclass")
 COMP_FN=$(pq -c "SELECT change_function FROM change_tracking.tracked_relations WHERE relation='public.comp'::regclass")
 init_barrier
@@ -136,7 +170,7 @@ assert_eq "concurrent write captured once" "1" \
 assert_eq "concurrent update captured once" "1" \
     "$(pq -c "SELECT count(*) FROM change_tracking.$COMP_FN($CP0) WHERE k='a' AND d='2026-01-01' AND change_operation='U'")"
 assert_eq "transactions applied" "2" \
-    "$(pq -c "SELECT applied_transactions FROM _change_tracking.logical_state")"
+    "$(pq -c "SELECT applied_transactions FROM _change_tracking.consumer_state")"
 
 pq >/dev/null <<SQL
 INSERT INTO public.items_replica (id, v)
@@ -177,6 +211,7 @@ assert_eq "comp converges in both directions after drain" "0" "$DIFF_COMP"
 
 echo "=== cleanup ==="
 stop_consumer
+pq -c "DROP EXTENSION pg_change_tracking" >/dev/null
 pq -c "SELECT pg_drop_replication_slot('$SLOT')" >/dev/null
 SLOT_OWNED=0
 assert_eq "slot removed" "0" \

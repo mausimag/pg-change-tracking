@@ -1,17 +1,15 @@
 #include "postgres.h"
 
 #include "access/relation.h"
-#include "access/xact.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
 #include "commands/event_trigger.h"
-#include "commands/trigger.h"
 #include "executor/spi.h"
 #include "fmgr.h"
 #include "lib/stringinfo.h"
 #include "miscadmin.h"
-#include "nodes/value.h"
+#include "nodes/parsenodes.h"
 #include "storage/proc.h"
 #include "utils/acl.h"
 #include "utils/builtins.h"
@@ -22,39 +20,30 @@
 #include "utils/ruleutils.h"
 #include "utils/snapmgr.h"
 #include "utils/timestamp.h"
-#include "utils/typcache.h"
 
 #include <inttypes.h>
 
 PG_MODULE_MAGIC;
 
 PG_FUNCTION_INFO_V1(pgct_enable);
-PG_FUNCTION_INFO_V1(pgct_enable_logical);
 PG_FUNCTION_INFO_V1(pgct_disable);
-PG_FUNCTION_INFO_V1(pgct_capture);
 PG_FUNCTION_INFO_V1(pgct_current_version);
 PG_FUNCTION_INFO_V1(pgct_min_valid_version);
 PG_FUNCTION_INFO_V1(pgct_validate_read);
 PG_FUNCTION_INFO_V1(pgct_configure);
 PG_FUNCTION_INFO_V1(pgct_cleanup);
-PG_FUNCTION_INFO_V1(pgct_no_truncate);
 PG_FUNCTION_INFO_V1(pgct_protect_ddl);
-PG_FUNCTION_INFO_V1(pgct_on_ddl_start);
+PG_FUNCTION_INFO_V1(pgct_protect_publication);
 
 Datum pgct_enable(PG_FUNCTION_ARGS);
-Datum pgct_enable_logical(PG_FUNCTION_ARGS);
 Datum pgct_disable(PG_FUNCTION_ARGS);
-Datum pgct_capture(PG_FUNCTION_ARGS);
 Datum pgct_current_version(PG_FUNCTION_ARGS);
 Datum pgct_min_valid_version(PG_FUNCTION_ARGS);
 Datum pgct_validate_read(PG_FUNCTION_ARGS);
 Datum pgct_configure(PG_FUNCTION_ARGS);
 Datum pgct_cleanup(PG_FUNCTION_ARGS);
-Datum pgct_no_truncate(PG_FUNCTION_ARGS);
 Datum pgct_protect_ddl(PG_FUNCTION_ARGS);
-Datum pgct_on_ddl_start(PG_FUNCTION_ARGS);
-
-void _PG_init(void);
+Datum pgct_protect_publication(PG_FUNCTION_ARGS);
 
 typedef struct PgctKeyColumn
 {
@@ -67,25 +56,20 @@ typedef struct PgctKeyColumn
     char *collation_name;
 } PgctKeyColumn;
 
-typedef struct PgctCaptureColumn
-{
-    AttrNumber attnum;
-    char *name;
-    Oid type_oid;
-    Oid collation_oid;
-} PgctCaptureColumn;
-
-static int64 pgct_tx_version = 0;
-static SubTransactionId pgct_version_subxid = InvalidSubTransactionId;
 #define PGCT_CLEANUP_DEFAULT_BATCH 1000
+#define PGCT_BOOTSTRAP_LOCK_KEY INT64_C(8099551806316769135)
 
-static int64 pgct_tx_order = 0;
-static bool pgct_callbacks_registered = false;
 static int pgct_internal_ddl_depth = 0;
 
 static void pgct_check_owner(Relation rel);
 static void pgct_require_superuser(const char *function_name);
 static void pgct_check_ddl_invariants(void);
+static void pgct_check_publication_invariants(void);
+static bool pgct_try_lock_registration(bool shared);
+static bool pgct_get_consumer_publication_latest(char **publication);
+static void pgct_reject_registered_state(void);
+static void pgct_require_ready_state_spi(void);
+static bool pgct_pub_node_matches(Node *node, const char *pubname);
 static int64 pgct_cleanup_batch(int32 max_versions);
 static bool pgct_name_is_reserved(const char *name);
 static bool pgct_key_name_exists(PgctKeyColumn *cols, int ncols,
@@ -93,8 +77,6 @@ static bool pgct_key_name_exists(PgctKeyColumn *cols, int ncols,
 static char *pgct_choose_aux_column(PgctKeyColumn *cols, int ncols,
                                     const char *base);
 static void pgct_insert_version_row(int64 version);
-static int64 pgct_get_or_allocate_version(void);
-static int64 pgct_next_order(void);
 static int64 pgct_get_current_version_spi(void);
 static void pgct_assert_readable(Oid relid, const char *relname);
 static void pgct_find_tracking_relation(Oid relid, char **relname,
@@ -104,72 +86,13 @@ static Oid pgct_find_regprocedure_oid(const char *signature);
 static Oid pgct_find_regtype_oid(const char *name);
 static bool pgct_is_extension_member(Oid classid, Oid objid);
 static void pgct_drop_tracking_objects(const char *function_name);
-static void pgct_enable_internal(Oid relid, bool logical);
+static void pgct_enable_internal(Oid relid);
 static void pgct_create_typed_objects(Oid relid, PgctKeyColumn *cols, int ncols,
                                       const char *aux_table,
                                       const char *order_column,
                                       const char *change_function);
 static void pgct_append_key_list(StringInfo buf, PgctKeyColumn *cols, int ncols,
                                  const char *alias);
-static void pgct_capture_event(const char *aux_table, const char *order_column,
-                               PgctCaptureColumn *cols, int ncols,
-                               Datum *values, int64 version, char operation);
-static bool pgct_key_values_equal(PgctCaptureColumn *cols, int ncols,
-                                  Datum *oldvals, bool *oldnulls,
-                                  Datum *newvals, bool *newnulls);
-static void pgct_fetch_key_values(TupleDesc tupdesc, HeapTuple tuple,
-                                  PgctCaptureColumn *cols, int ncols,
-                                  Datum *values, bool *nulls);
-static void pgct_xact_callback(XactEvent event, void *arg);
-static void pgct_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
-                                  SubTransactionId parentSubid, void *arg);
-
-void _PG_init(void)
-{
-    if (!pgct_callbacks_registered)
-    {
-        RegisterXactCallback(pgct_xact_callback, NULL);
-        RegisterSubXactCallback(pgct_subxact_callback, NULL);
-        pgct_callbacks_registered = true;
-    }
-}
-
-static void pgct_xact_callback(XactEvent event, void *arg)
-{
-    switch (event)
-    {
-    case XACT_EVENT_COMMIT:
-    case XACT_EVENT_PARALLEL_COMMIT:
-    case XACT_EVENT_ABORT:
-    case XACT_EVENT_PARALLEL_ABORT:
-    case XACT_EVENT_PREPARE:
-        pgct_tx_version = 0;
-        pgct_version_subxid = InvalidSubTransactionId;
-        pgct_tx_order = 0;
-        pgct_internal_ddl_depth = 0;
-        break;
-    default:
-        break;
-    }
-}
-
-static void pgct_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
-                                  SubTransactionId parentSubid, void *arg)
-{
-    if (event == SUBXACT_EVENT_COMMIT_SUB && pgct_tx_version != 0 &&
-        pgct_version_subxid == mySubid)
-        pgct_version_subxid = parentSubid;
-
-    if (event != SUBXACT_EVENT_ABORT_SUB)
-        return;
-
-    pgct_internal_ddl_depth = 0;
-    if (pgct_tx_version != 0 && pgct_version_subxid == mySubid)
-    {
-        pgct_tx_version = 0;
-        pgct_version_subxid = InvalidSubTransactionId;
-    }
-}
 
 /*
  * Check ownership against the caller of the security-definer function, not
@@ -249,38 +172,6 @@ static void pgct_insert_version_row(int64 version)
         argtypes, values, NULL, false, 0);
     if (rc != SPI_OK_INSERT)
         elog(ERROR, "could not record change tracking version");
-}
-
-static int64 pgct_get_or_allocate_version(void)
-{
-    int rc;
-    bool isnull;
-    Datum value;
-
-    if (pgct_tx_version != 0)
-        return pgct_tx_version;
-
-    rc = SPI_execute(
-        "UPDATE _change_tracking.state "
-        "SET last_version = last_version + 1 RETURNING last_version",
-        false, 1);
-    if (rc != SPI_OK_UPDATE_RETURNING || SPI_processed != 1)
-        elog(ERROR, "could not allocate change tracking version");
-
-    value =
-        SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull);
-    if (isnull)
-        elog(ERROR, "allocated change tracking version is null");
-    pgct_tx_version = DatumGetInt64(value);
-    pgct_version_subxid = GetCurrentSubTransactionId();
-    pgct_insert_version_row(pgct_tx_version);
-    return pgct_tx_version;
-}
-
-static int64 pgct_next_order(void)
-{
-    pgct_tx_order++;
-    return pgct_tx_order;
 }
 
 static int64 pgct_get_current_version_spi(void)
@@ -636,225 +527,263 @@ static void pgct_create_typed_objects(Oid relid, PgctKeyColumn *cols, int ncols,
         elog(ERROR, "could not add tracking function to extension");
 }
 
-static void pgct_capture_event(const char *aux_table, const char *order_column,
-                               PgctCaptureColumn *cols, int ncols,
-                               Datum *values, int64 version, char operation)
+static bool pgct_try_lock_registration(bool shared)
 {
-    StringInfoData sql;
-    Oid *argtypes;
-    Datum *args;
-    int nargs = ncols + 2;
-    int i;
     int rc;
+    bool isnull;
+    Datum value;
+    const char *query;
 
-    initStringInfo(&sql);
-    appendStringInfo(&sql, "INSERT INTO _change_tracking.%s (",
-                     quote_identifier(aux_table));
-    for (i = 0; i < ncols; i++)
-    {
-        appendStringInfo(&sql, "%s, ", quote_identifier(cols[i].name));
-    }
-    appendStringInfo(&sql, "change_version, change_operation, %s) VALUES (",
-                     quote_identifier(order_column));
-    for (i = 0; i < ncols; i++)
-        appendStringInfo(&sql, "$%d, ", i + 1);
-    appendStringInfo(&sql, "$%d, '%c', $%d)", ncols + 1, operation, ncols + 2);
+    query = shared ? "SELECT pg_catalog.pg_try_advisory_xact_lock_shared("
+                     "8099551806316769135)"
+                   : "SELECT pg_catalog.pg_try_advisory_xact_lock("
+                     "8099551806316769135)";
+    rc = SPI_execute(query, false, 1);
+    if (rc != SPI_OK_SELECT || SPI_processed != 1)
+        elog(ERROR, "could not lock change tracking registration");
 
-    argtypes = palloc(sizeof(Oid) * nargs);
-    args = palloc(sizeof(Datum) * nargs);
-    for (i = 0; i < ncols; i++)
-    {
-        argtypes[i] = cols[i].type_oid;
-        args[i] = values[i];
-    }
-    argtypes[ncols] = INT8OID;
-    args[ncols] = Int64GetDatum(version);
-    argtypes[ncols + 1] = INT8OID;
-    args[ncols + 1] = Int64GetDatum(pgct_next_order());
-
-    rc = SPI_execute_with_args(sql.data, nargs, argtypes, args, NULL, false, 0);
-    if (rc != SPI_OK_INSERT)
-        elog(ERROR, "could not capture change tracking event");
+    value =
+        SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull);
+    if (isnull)
+        elog(ERROR, "registration lock result is null");
+    return DatumGetBool(value);
 }
 
-static void pgct_fetch_key_values(TupleDesc tupdesc, HeapTuple tuple,
-                                  PgctCaptureColumn *cols, int ncols,
-                                  Datum *values, bool *nulls)
+/*
+ * Read persisted consumer metadata with a fresh snapshot so administrative
+ * operations started with an older REPEATABLE READ/SERIALIZABLE snapshot can
+ * still detect a concurrent bootstrap.
+ */
+static bool pgct_get_consumer_publication_latest(char **publication)
 {
-    int i;
+    SPIPlanPtr plan;
+    Snapshot snapshot;
+    int rc;
+    char *value;
 
-    if (tuple == NULL)
-        elog(ERROR, "trigger tuple is null");
-    for (i = 0; i < ncols; i++)
-        values[i] = heap_getattr(tuple, cols[i].attnum, tupdesc, &nulls[i]);
-}
+    *publication = NULL;
+    plan = SPI_prepare("SELECT publication_name::text "
+                       "FROM _change_tracking.consumer_state WHERE singleton",
+                       0, NULL);
+    if (plan == NULL)
+        elog(ERROR, "could not prepare consumer state query");
 
-static bool pgct_key_values_equal(PgctCaptureColumn *cols, int ncols,
-                                  Datum *oldvals, bool *oldnulls,
-                                  Datum *newvals, bool *newnulls)
-{
-    int i;
+    snapshot = GetLatestSnapshot();
+    rc = SPI_execute_snapshot(plan, NULL, NULL, snapshot, InvalidSnapshot, true,
+                              false, 1);
+    SPI_freeplan(plan);
+    if (rc != SPI_OK_SELECT)
+        elog(ERROR, "could not inspect consumer state");
 
-    for (i = 0; i < ncols; i++)
-    {
-        TypeCacheEntry *typentry;
+    if (SPI_processed == 0)
+        return false;
 
-        if (oldnulls[i] || newnulls[i])
-        {
-            if (oldnulls[i] != newnulls[i])
-                return false;
-            continue;
-        }
-
-        typentry = lookup_type_cache(cols[i].type_oid, TYPECACHE_EQ_OPR_FINFO);
-        if (!OidIsValid(typentry->eq_opr_finfo.fn_oid))
-            elog(ERROR, "primary key type does not support equality");
-
-        if (!DatumGetBool(FunctionCall2Coll(&typentry->eq_opr_finfo,
-                                            cols[i].collation_oid, oldvals[i],
-                                            newvals[i])))
-            return false;
-    }
+    value = SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1);
+    if (value == NULL)
+        elog(ERROR, "consumer state publication name is null");
+    *publication = pstrdup(value);
     return true;
 }
 
-Datum pgct_capture(PG_FUNCTION_ARGS)
+static void pgct_reject_registered_state(void)
 {
-    TriggerData *trigdata;
-    Relation rel;
-    TupleDesc tupdesc;
-    Oid relid;
-    bool is_insert;
-    bool is_update;
-    bool is_delete;
-    Oid argtypes[1];
-    Datum values[1];
+    char *publication = NULL;
+
+    if (pgct_get_consumer_publication_latest(&publication))
+        ereport(ERROR,
+                (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                 errmsg("cannot change tracked relations after bootstrap"),
+                 errdetail("The set of tracked relations is fixed while "
+                           "synchronization state exists."),
+                 errhint("Drop and recreate the extension to change tracked "
+                         "relations, then bootstrap again.")));
+}
+
+static void pgct_require_ready_state_spi(void)
+{
     int rc;
-    char *aux_table;
-    char *order_column;
+    char *status;
+
+    rc = SPI_execute("SELECT status::text FROM _change_tracking.consumer_state "
+                     "WHERE singleton",
+                     true, 1);
+    if (rc != SPI_OK_SELECT)
+        elog(ERROR, "could not inspect consumer state");
+    if (SPI_processed == 0)
+        return;
+
+    status = SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1);
+    if (status == NULL)
+        elog(ERROR, "consumer state status is null");
+    if (strcmp(status, "ready") != 0)
+        ereport(ERROR,
+                (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                 errmsg("change tracking synchronization state is invalid"),
+                 errdetail("Reading changes is unavailable after "
+                           "synchronization was invalidated."),
+                 errhint("Perform a fresh bootstrap and full reload of tracked "
+                         "relations.")));
+}
+
+static void pgct_check_publication_invariants(void)
+{
+    int rc;
     bool isnull;
     Datum value;
-    int ncols;
-    int i;
-    PgctCaptureColumn *cols;
-    Datum *oldvals;
-    bool *oldnulls;
-    Datum *newvals;
-    bool *newnulls;
-    int64 version;
+    char *pubname;
+    char *pubname_copy;
+    Oid argtypes[1] = {TEXTOID};
+    Datum values[1];
 
-    if (!CALLED_AS_TRIGGER(fcinfo))
-        elog(ERROR, "pgct_capture must be called as a trigger");
-
-    trigdata = (TriggerData *)fcinfo->context;
-    if (!TRIGGER_FIRED_AFTER(trigdata->tg_event) ||
-        !TRIGGER_FIRED_FOR_ROW(trigdata->tg_event))
-        elog(ERROR, "pgct_capture must be an AFTER ROW trigger");
-
-    is_insert = TRIGGER_FIRED_BY_INSERT(trigdata->tg_event);
-    is_update = TRIGGER_FIRED_BY_UPDATE(trigdata->tg_event);
-    is_delete = TRIGGER_FIRED_BY_DELETE(trigdata->tg_event);
-    if (!is_insert && !is_update && !is_delete)
-        elog(ERROR, "unsupported trigger event");
-
-    rel = trigdata->tg_relation;
-    relid = RelationGetRelid(rel);
-    tupdesc = RelationGetDescr(rel);
-
-    if (SPI_connect() != SPI_OK_CONNECT)
-        elog(ERROR, "could not connect to SPI");
-
-    argtypes[0] = OIDOID;
-    values[0] = ObjectIdGetDatum(relid);
-    rc = SPI_execute_with_args(
-        "SELECT k.attnum, k.column_name, k.type_oid, k.collation_oid, "
-        "r.aux_table, r.order_column FROM _change_tracking.relations r "
-        "JOIN _change_tracking.key_columns k ON k.tracking_id = r.tracking_id "
-        "WHERE r.relid = $1 ORDER BY k.position",
-        1, argtypes, values, NULL, true, 0);
+    rc = SPI_execute(
+        "SELECT publication_name::text FROM _change_tracking.consumer_state "
+        "WHERE singleton",
+        true, 1);
     if (rc != SPI_OK_SELECT)
-        elog(ERROR, "could not inspect tracked relation");
-    ncols = (int)SPI_processed;
-    if (ncols == 0)
-        ereport(ERROR,
-                (errcode(ERRCODE_UNDEFINED_OBJECT),
-                 errmsg("trigger fired for an untracked relation"),
-                 errdetail("Relation OID %u is not registered or has no key.",
-                           relid)));
-    aux_table = SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 5);
-    order_column =
-        SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 6);
-    if (aux_table == NULL || order_column == NULL)
-        elog(ERROR, "tracking table metadata is null");
-    aux_table = pstrdup(aux_table);
-    order_column = pstrdup(order_column);
+        elog(ERROR, "could not inspect consumer state");
+    if (SPI_processed == 0)
+        return;
 
-    cols = palloc(sizeof(PgctCaptureColumn) * ncols);
-    for (i = 0; i < ncols; i++)
+    pubname = SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1);
+    if (pubname == NULL)
+        elog(ERROR, "consumer state publication name is null");
+    pubname_copy = pstrdup(pubname);
+    values[0] = CStringGetTextDatum(pubname_copy);
+
+    rc = SPI_execute_with_args(
+        "SELECT puballtables, pubinsert, pubupdate, pubdelete, pubtruncate "
+        "FROM pg_catalog.pg_publication WHERE pubname = $1",
+        1, argtypes, values, NULL, false, 1);
+    if (rc != SPI_OK_SELECT)
+        elog(ERROR, "could not inspect publication");
+
+    if (SPI_processed == 0)
+        ereport(
+            ERROR,
+            (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+             errmsg("cannot modify publication \"%s\" used by change tracking",
+                    pubname_copy),
+             errdetail("The bound publication is missing or was renamed."),
+             errhint("Stop the consumer and follow the documented reset "
+                     "procedure.")));
+
+    if (DatumGetBool(SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc,
+                                   1, &isnull)) ||
+        isnull ||
+        !DatumGetBool(SPI_getbinval(SPI_tuptable->vals[0],
+                                    SPI_tuptable->tupdesc, 2, &isnull)) ||
+        isnull ||
+        !DatumGetBool(SPI_getbinval(SPI_tuptable->vals[0],
+                                    SPI_tuptable->tupdesc, 3, &isnull)) ||
+        isnull ||
+        !DatumGetBool(SPI_getbinval(SPI_tuptable->vals[0],
+                                    SPI_tuptable->tupdesc, 4, &isnull)) ||
+        isnull ||
+        !DatumGetBool(SPI_getbinval(SPI_tuptable->vals[0],
+                                    SPI_tuptable->tupdesc, 5, &isnull)) ||
+        isnull)
+        ereport(
+            ERROR,
+            (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+             errmsg("cannot modify publication \"%s\" used by change tracking",
+                    pubname_copy),
+             errdetail("The publication must be explicit and publish insert, "
+                       "update, delete and truncate."),
+             errhint("Stop the consumer and follow the documented reset "
+                     "procedure.")));
+
+    rc = SPI_execute_with_args(
+        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_publication_tables "
+        "WHERE pubname::text = $1 AND rowfilter IS NOT NULL)",
+        1, argtypes, values, NULL, false, 1);
+    if (rc != SPI_OK_SELECT || SPI_processed != 1)
+        elog(ERROR, "could not inspect publication row filters");
+    value =
+        SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull);
+    if (isnull || DatumGetBool(value))
+        ereport(
+            ERROR,
+            (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+             errmsg("cannot modify publication \"%s\" used by change tracking",
+                    pubname_copy),
+             errdetail("Publication row filters can omit tracked changes."),
+             errhint("Stop the consumer and follow the documented reset "
+                     "procedure.")));
+
+    rc = SPI_execute_with_args(
+        "SELECT "
+        "(SELECT count(*) FROM pg_catalog.pg_publication_tables "
+        "WHERE pubname::text = $1), "
+        "(SELECT count(*) FROM _change_tracking.relations r "
+        "JOIN pg_catalog.pg_publication_tables pt "
+        "ON pt.pubname::text = $1 "
+        "AND pt.schemaname::text = r.schema_name::text "
+        "AND pt.tablename::text = r.table_name::text), "
+        "(SELECT count(*) FROM _change_tracking.relations)",
+        1, argtypes, values, NULL, false, 1);
+    if (rc != SPI_OK_SELECT || SPI_processed != 1)
+        elog(ERROR, "could not inspect publication membership");
     {
-        HeapTuple tuple = SPI_tuptable->vals[i];
-        TupleDesc desc = SPI_tuptable->tupdesc;
-        char *text;
+        int64 pub_tables = DatumGetInt64(SPI_getbinval(
+            SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull));
+        int64 matched = isnull
+                            ? -1
+                            : DatumGetInt64(SPI_getbinval(SPI_tuptable->vals[0],
+                                                          SPI_tuptable->tupdesc,
+                                                          2, &isnull));
+        int64 registered = isnull ? -1
+                                  : DatumGetInt64(SPI_getbinval(
+                                        SPI_tuptable->vals[0],
+                                        SPI_tuptable->tupdesc, 3, &isnull));
 
-        value = SPI_getbinval(tuple, desc, 1, &isnull);
-        cols[i].attnum = DatumGetInt16(value);
-        text = SPI_getvalue(tuple, desc, 2);
-        if (text == NULL)
-            elog(ERROR, "primary key column name is null");
-        cols[i].name = pstrdup(text);
-        value = SPI_getbinval(tuple, desc, 3, &isnull);
-        cols[i].type_oid = DatumGetObjectId(value);
-        value = SPI_getbinval(tuple, desc, 4, &isnull);
-        cols[i].collation_oid = DatumGetObjectId(value);
+        if (isnull || pub_tables != matched || matched != registered)
+            ereport(
+                ERROR,
+                (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                 errmsg("cannot modify publication \"%s\" used by change "
+                        "tracking",
+                        pubname_copy),
+                 errdetail("Publication membership does not match registered "
+                           "relations."),
+                 errhint("Stop the consumer and follow the documented reset "
+                         "procedure.")));
     }
 
-    version = pgct_get_or_allocate_version();
-
-    oldvals = palloc(sizeof(Datum) * ncols);
-    oldnulls = palloc(sizeof(bool) * ncols);
-    newvals = palloc(sizeof(Datum) * ncols);
-    newnulls = palloc(sizeof(bool) * ncols);
-
-    if (is_insert)
-    {
-        pgct_fetch_key_values(tupdesc, trigdata->tg_trigtuple, cols, ncols,
-                              newvals, newnulls);
-        pgct_capture_event(aux_table, order_column, cols, ncols, newvals,
-                           version, 'I');
-    }
-    else if (is_delete)
-    {
-        pgct_fetch_key_values(tupdesc, trigdata->tg_trigtuple, cols, ncols,
-                              oldvals, oldnulls);
-        pgct_capture_event(aux_table, order_column, cols, ncols, oldvals,
-                           version, 'D');
-    }
-    else
-    {
-        pgct_fetch_key_values(tupdesc, trigdata->tg_trigtuple, cols, ncols,
-                              oldvals, oldnulls);
-        pgct_fetch_key_values(tupdesc, trigdata->tg_newtuple, cols, ncols,
-                              newvals, newnulls);
-        if (pgct_key_values_equal(cols, ncols, oldvals, oldnulls, newvals,
-                                  newnulls))
-        {
-            pgct_capture_event(aux_table, order_column, cols, ncols, newvals,
-                               version, 'U');
-        }
-        else
-        {
-            pgct_capture_event(aux_table, order_column, cols, ncols, oldvals,
-                               version, 'D');
-            pgct_capture_event(aux_table, order_column, cols, ncols, newvals,
-                               version, 'I');
-        }
-    }
-
-    SPI_finish();
-
-    if (is_update)
-        return PointerGetDatum(trigdata->tg_newtuple);
-    return PointerGetDatum(trigdata->tg_trigtuple);
+    rc = SPI_execute_with_args(
+        "SELECT EXISTS ("
+        "SELECT 1 FROM _change_tracking.relations r "
+        "JOIN pg_catalog.pg_publication_tables pt "
+        "ON pt.pubname::text = $1 "
+        "AND pt.schemaname::text = r.schema_name::text "
+        "AND pt.tablename::text = r.table_name::text "
+        "WHERE (SELECT count(*) FROM pg_catalog.unnest(pt.attnames)) <> "
+        "(SELECT count(*) FROM pg_catalog.pg_attribute a "
+        "WHERE a.attrelid = r.relid AND a.attnum > 0 "
+        "AND NOT a.attisdropped AND a.attgenerated = '') "
+        "OR EXISTS ("
+        "SELECT 1 FROM pg_catalog.unnest(pt.attnames) "
+        "WITH ORDINALITY AS pub_col(attname, ord) "
+        "JOIN (SELECT a.attname, "
+        "row_number() OVER (ORDER BY a.attnum) AS ord "
+        "FROM pg_catalog.pg_attribute a "
+        "WHERE a.attrelid = r.relid AND a.attnum > 0 "
+        "AND NOT a.attisdropped AND a.attgenerated = '') src "
+        "ON src.ord = pub_col.ord "
+        "WHERE pub_col.attname::text <> src.attname::text))",
+        1, argtypes, values, NULL, false, 1);
+    if (rc != SPI_OK_SELECT || SPI_processed != 1)
+        elog(ERROR, "could not inspect publication columns");
+    value =
+        SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull);
+    if (isnull || DatumGetBool(value))
+        ereport(
+            ERROR,
+            (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+             errmsg("cannot modify publication \"%s\" used by change tracking",
+                    pubname_copy),
+             errdetail("Publication columns can omit tracked columns."),
+             errhint("Stop the consumer and follow the documented reset "
+                     "procedure.")));
 }
 
 static void pgct_check_ddl_invariants(void)
@@ -869,22 +798,16 @@ static void pgct_check_ddl_invariants(void)
         "IS NOT NULL "
         "AND pg_catalog.to_regclass('_change_tracking.state') IS NOT NULL "
         "AND pg_catalog.to_regclass('_change_tracking.versions') IS NOT NULL "
-        "AND pg_catalog.to_regclass('_change_tracking.logical_relations') "
+        "AND pg_catalog.to_regclass('_change_tracking.relation_columns') "
         "IS NOT NULL "
-        "AND pg_catalog.to_regclass('_change_tracking.logical_columns') "
-        "IS NOT NULL "
-        "AND pg_catalog.to_regclass('_change_tracking.logical_state') "
-        "IS NOT NULL "
-        "AND pg_catalog.to_regprocedure('_change_tracking.capture()') "
-        "IS NOT NULL "
-        "AND pg_catalog.to_regprocedure('_change_tracking.no_truncate()') "
+        "AND pg_catalog.to_regclass('_change_tracking.consumer_state') "
         "IS NOT NULL "
         "AND pg_catalog.to_regprocedure("
         "'_change_tracking.validate_read(oid,bigint)') IS NOT NULL "
         "AND pg_catalog.to_regprocedure("
         "'_change_tracking.protect_ddl()') IS NOT NULL "
         "AND pg_catalog.to_regprocedure("
-        "'_change_tracking.on_ddl_start()') IS NOT NULL",
+        "'_change_tracking.protect_publication()') IS NOT NULL",
         false, 1);
     if (rc != SPI_OK_SELECT || SPI_processed != 1)
         elog(ERROR, "could not inspect internal change tracking objects");
@@ -948,24 +871,6 @@ static void pgct_check_ddl_invariants(void)
         "WHERE ac.relname = r.aux_table "
         "AND ac.relnamespace = '_change_tracking'::regnamespace) "
         "THEN 'internal auxiliary table is missing' "
-        "WHEN lr.tracking_id IS NULL AND NOT EXISTS ("
-        "SELECT 1 FROM pg_catalog.pg_trigger t "
-        "WHERE t.tgrelid = r.relid AND t.tgname = '_pgct_capture' "
-        "AND t.tgenabled = 'O' AND t.tgfoid = ("
-        "SELECT p.oid FROM pg_catalog.pg_proc p "
-        "JOIN pg_catalog.pg_namespace pn ON pn.oid = p.pronamespace "
-        "WHERE pn.nspname = '_change_tracking' AND p.proname = 'capture' "
-        "AND p.pronargs = 0)) "
-        "THEN 'capture trigger is missing or disabled' "
-        "WHEN lr.tracking_id IS NULL AND NOT EXISTS ("
-        "SELECT 1 FROM pg_catalog.pg_trigger t "
-        "WHERE t.tgrelid = r.relid AND t.tgname = '_pgct_no_truncate' "
-        "AND t.tgenabled = 'O' AND t.tgfoid = ("
-        "SELECT p.oid FROM pg_catalog.pg_proc p "
-        "JOIN pg_catalog.pg_namespace pn ON pn.oid = p.pronamespace "
-        "WHERE pn.nspname = '_change_tracking' AND p.proname = 'no_truncate' "
-        "AND p.pronargs = 0)) "
-        "THEN 'truncate protection trigger is missing or disabled' "
         "WHEN NOT EXISTS ("
         "SELECT 1 FROM pg_catalog.pg_proc p "
         "JOIN pg_catalog.pg_namespace pn ON pn.oid = p.pronamespace "
@@ -980,8 +885,6 @@ static void pgct_check_ddl_invariants(void)
         "THEN 'typed row type is missing' "
         "ELSE NULL END AS reason "
         "FROM _change_tracking.relations r "
-        "LEFT JOIN _change_tracking.logical_relations lr "
-        "ON lr.tracking_id = r.tracking_id "
         "LEFT JOIN pg_catalog.pg_class c ON c.oid = r.relid "
         "LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
         "ORDER BY r.tracking_id",
@@ -1010,27 +913,122 @@ static void pgct_check_ddl_invariants(void)
                          "DDL operation.")));
         }
     }
+
+    pgct_check_publication_invariants();
 }
 
-Datum pgct_no_truncate(PG_FUNCTION_ARGS)
+static bool pgct_pub_node_matches(Node *node, const char *pubname)
 {
-    TriggerData *trigdata;
+    if (node == NULL || pubname == NULL)
+        return false;
+    if (IsA(node, String))
+        return strcmp(strVal((String *)node), pubname) == 0;
+    if (IsA(node, RangeVar))
+    {
+        RangeVar *rv = (RangeVar *)node;
 
-    if (!CALLED_AS_TRIGGER(fcinfo))
-        elog(ERROR, "pgct_no_truncate must be called as a trigger");
-    trigdata = (TriggerData *)fcinfo->context;
-    if (!TRIGGER_FIRED_BY_TRUNCATE(trigdata->tg_event))
-        elog(ERROR, "pgct_no_truncate must be a TRUNCATE trigger");
+        return rv->relname != NULL && strcmp(rv->relname, pubname) == 0;
+    }
+    if (IsA(node, List))
+    {
+        ListCell *lc;
 
-    ereport(ERROR,
-            (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-             errmsg("cannot truncate tracked relation \"%s\"",
-                    RelationGetRelationName(trigdata->tg_relation)),
-             errdetail("TRUNCATE would remove tracked rows without recording "
-                       "their deleted keys."),
-             errhint("Disable change tracking before truncating the "
-                     "relation.")));
+        foreach (lc, (List *)node)
+        {
+            if (pgct_pub_node_matches((Node *)lfirst(lc), pubname))
+                return true;
+        }
+    }
+    return false;
+}
 
+Datum pgct_protect_publication(PG_FUNCTION_ARGS)
+{
+    EventTriggerData *ev;
+    AlterPublicationStmt *alter_stmt = NULL;
+    RenameStmt *rename_stmt = NULL;
+    DropStmt *drop_stmt = NULL;
+    bool publication_ddl = false;
+    char *bound = NULL;
+
+    if (!CALLED_AS_EVENT_TRIGGER(fcinfo))
+        elog(ERROR,
+             "pgct_protect_publication must be called as an event trigger");
+
+    if (pgct_internal_ddl_depth > 0)
+        PG_RETURN_NULL();
+
+    ev = (EventTriggerData *)fcinfo->context;
+    if (ev->parsetree == NULL)
+        PG_RETURN_NULL();
+
+    if (IsA(ev->parsetree, AlterPublicationStmt))
+    {
+        alter_stmt = (AlterPublicationStmt *)ev->parsetree;
+        if (alter_stmt->pubname == NULL)
+            PG_RETURN_NULL();
+        publication_ddl = true;
+    }
+    else if (IsA(ev->parsetree, RenameStmt))
+    {
+        rename_stmt = (RenameStmt *)ev->parsetree;
+        if (rename_stmt->renameType != OBJECT_PUBLICATION)
+            PG_RETURN_NULL();
+        publication_ddl = true;
+    }
+    else if (IsA(ev->parsetree, DropStmt))
+    {
+        drop_stmt = (DropStmt *)ev->parsetree;
+        if (drop_stmt->removeType != OBJECT_PUBLICATION)
+            PG_RETURN_NULL();
+        publication_ddl = true;
+    }
+    else
+        PG_RETURN_NULL();
+
+    if (!publication_ddl)
+        PG_RETURN_NULL();
+
+    if (SPI_connect() != SPI_OK_CONNECT)
+        elog(ERROR, "could not connect to SPI");
+
+    if (!pgct_try_lock_registration(true))
+        ereport(ERROR,
+                (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                 errmsg("cannot modify publication while another change "
+                        "tracking administrative operation is in progress"),
+                 errdetail("A bootstrap, registration or publication change "
+                           "operation holds the change tracking coordination "
+                           "lock."),
+                 errhint("Retry after the concurrent operation finishes.")));
+
+    if (pgct_get_consumer_publication_latest(&bound))
+    {
+        bool matches = false;
+
+        if (alter_stmt != NULL)
+            matches = strcmp(alter_stmt->pubname, bound) == 0;
+        else if (rename_stmt != NULL)
+            matches = pgct_pub_node_matches(rename_stmt->object, bound) ||
+                      (rename_stmt->subname != NULL &&
+                       strcmp(rename_stmt->subname, bound) == 0);
+        else if (drop_stmt != NULL)
+            matches = pgct_pub_node_matches((Node *)drop_stmt->objects, bound);
+
+        if (matches)
+            ereport(
+                ERROR,
+                (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                 errmsg("cannot modify publication \"%s\" used by change "
+                        "tracking",
+                        bound),
+                 errdetail("The publication is bound to persisted "
+                           "synchronization state."),
+                 errhint("Stop the consumer and follow the documented reset "
+                         "procedure.")));
+    }
+
+    SPI_finish();
     PG_RETURN_NULL();
 }
 
@@ -1070,140 +1068,21 @@ Datum pgct_protect_ddl(PG_FUNCTION_ARGS)
     PG_RETURN_NULL();
 }
 
-Datum pgct_on_ddl_start(PG_FUNCTION_ARGS)
-{
-    EventTriggerData *ev;
-    DropStmt *stmt;
-    ListCell *lc;
-    bool drops_extension = false;
-    int rc;
-    uint64 i;
-    char **schemas;
-    char **tables;
-    int count;
-
-    if (!CALLED_AS_EVENT_TRIGGER(fcinfo))
-        elog(ERROR, "pgct_on_ddl_start must be called as an event trigger");
-
-    if (pgct_internal_ddl_depth > 0)
-        PG_RETURN_NULL();
-
-    ev = (EventTriggerData *)fcinfo->context;
-    if (!IsA(ev->parsetree, DropStmt))
-        PG_RETURN_NULL();
-
-    stmt = (DropStmt *)ev->parsetree;
-    if (stmt->removeType != OBJECT_EXTENSION)
-        PG_RETURN_NULL();
-
-    foreach (lc, stmt->objects)
-    {
-        Node *object = (Node *)lfirst(lc);
-
-        if (IsA(object, String))
-        {
-            String *value = (String *)object;
-
-            if (strcmp(value->sval, "pg_change_tracking") == 0)
-            {
-                drops_extension = true;
-                break;
-            }
-        }
-        else if (IsA(object, List))
-        {
-            List *name = (List *)object;
-
-            if (list_length(name) == 1)
-            {
-                String *value = linitial_node(String, name);
-
-                if (strcmp(value->sval, "pg_change_tracking") == 0)
-                {
-                    drops_extension = true;
-                    break;
-                }
-            }
-        }
-    }
-
-    if (!drops_extension)
-        PG_RETURN_NULL();
-
-    pgct_internal_ddl_depth++;
-    if (SPI_connect() != SPI_OK_CONNECT)
-        elog(ERROR, "could not connect to SPI");
-
-    rc = SPI_execute("SELECT schema_name::text, table_name::text "
-                     "FROM _change_tracking.relations ORDER BY tracking_id",
-                     false, 0);
-    if (rc != SPI_OK_SELECT)
-        elog(ERROR, "could not list tracked relations for drop extension");
-
-    count = (int)SPI_processed;
-    schemas = count > 0 ? palloc(sizeof(char *) * count) : NULL;
-    tables = count > 0 ? palloc(sizeof(char *) * count) : NULL;
-    for (i = 0; i < SPI_processed; i++)
-    {
-        char *schema =
-            SPI_getvalue(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 1);
-        char *table =
-            SPI_getvalue(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 2);
-
-        if (schema == NULL || table == NULL)
-            elog(ERROR, "tracked relation name is null");
-        schemas[i] = pstrdup(schema);
-        tables[i] = pstrdup(table);
-    }
-
-    for (i = 0; i < (uint64)count; i++)
-    {
-        char *qualified = quote_qualified_identifier(schemas[i], tables[i]);
-        char *sql;
-
-        sql = psprintf("DROP TRIGGER IF EXISTS _pgct_capture ON %s", qualified);
-        rc = SPI_execute(sql, false, 0);
-        if (rc != SPI_OK_UTILITY)
-            elog(ERROR, "could not drop change tracking trigger");
-
-        sql = psprintf("DROP TRIGGER IF EXISTS _pgct_no_truncate ON %s",
-                       qualified);
-        rc = SPI_execute(sql, false, 0);
-        if (rc != SPI_OK_UTILITY)
-            elog(ERROR, "could not drop truncate protection trigger");
-    }
-
-    pgct_internal_ddl_depth--;
-    SPI_finish();
-    PG_RETURN_NULL();
-}
-
 Datum pgct_enable(PG_FUNCTION_ARGS)
 {
     if (PG_ARGISNULL(0))
         ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
                         errmsg("relation cannot be null")));
 
-    pgct_enable_internal(PG_GETARG_OID(0), false);
+    pgct_enable_internal(PG_GETARG_OID(0));
     PG_RETURN_VOID();
 }
 
-Datum pgct_enable_logical(PG_FUNCTION_ARGS)
-{
-    if (PG_ARGISNULL(0))
-        ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
-                        errmsg("relation cannot be null")));
-
-    pgct_enable_internal(PG_GETARG_OID(0), true);
-    PG_RETURN_VOID();
-}
-
-static void pgct_enable_internal(Oid relid, bool logical)
+static void pgct_enable_internal(Oid relid)
 {
     Relation rel;
     char *relname;
     char *nspname;
-    char *qualified_rel;
     Oid argtypes[1];
     Datum values[1];
     int rc;
@@ -1216,7 +1095,6 @@ static void pgct_enable_internal(Oid relid, bool logical)
     char *aux_table;
     char *change_function;
     StringInfoData ddl;
-    char *trigger_sql;
 
     rel = try_relation_open(relid, AccessShareLock);
     if (rel == NULL)
@@ -1248,62 +1126,77 @@ static void pgct_enable_internal(Oid relid, bool logical)
 
     relname = pstrdup(RelationGetRelationName(rel));
     nspname = pstrdup(get_namespace_name(RelationGetNamespace(rel)));
-    qualified_rel = quote_qualified_identifier(nspname, relname);
     relation_close(rel, NoLock);
 
     pgct_internal_ddl_depth++;
-    if (SPI_connect() != SPI_OK_CONNECT)
-        elog(ERROR, "could not connect to SPI");
-
-    argtypes[0] = OIDOID;
-    values[0] = ObjectIdGetDatum(relid);
-    rc = SPI_execute_with_args(
-        "SELECT a.attnum, a.attname, a.atttypid, a.atttypmod, a.attcollation "
-        "FROM pg_catalog.pg_index i "
-        "CROSS JOIN LATERAL pg_catalog.unnest(i.indkey::smallint[]) "
-        "WITH ORDINALITY AS k(attnum, ord) "
-        "JOIN pg_catalog.pg_attribute a "
-        "ON a.attrelid = i.indrelid AND a.attnum = k.attnum "
-        "WHERE i.indrelid = $1 AND i.indisprimary AND i.indisvalid "
-        "AND k.ord <= i.indnkeyatts "
-        "ORDER BY k.ord",
-        1, argtypes, values, NULL, true, 0);
-    if (rc != SPI_OK_SELECT)
-        elog(ERROR, "could not inspect primary key");
-
-    ncols = (int)SPI_processed;
-    if (ncols == 0)
-        ereport(ERROR,
-                (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-                 errmsg("relation \"%s\" has no primary key", relname),
-                 errhint("Add a primary key to the table before enabling "
-                         "change tracking.")));
-
-    cols = palloc(sizeof(PgctKeyColumn) * ncols);
-    for (i = 0; i < ncols; i++)
+    PG_TRY();
     {
-        HeapTuple tuple = SPI_tuptable->vals[i];
-        TupleDesc tupdesc = SPI_tuptable->tupdesc;
-        bool isnull;
-        Datum value;
-        char *attname;
+        if (SPI_connect() != SPI_OK_CONNECT)
+            elog(ERROR, "could not connect to SPI");
 
-        value = SPI_getbinval(tuple, tupdesc, 1, &isnull);
-        cols[i].attnum = DatumGetInt16(value);
-        attname = SPI_getvalue(tuple, tupdesc, 2);
-        if (attname == NULL)
-            elog(ERROR, "primary key column name is null");
-        cols[i].name = pstrdup(attname);
+        if (!pgct_try_lock_registration(false))
+            ereport(
+                ERROR,
+                (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                 errmsg("cannot change tracked relations while another change "
+                        "tracking administrative operation is in progress"),
+                 errdetail("A bootstrap, registration or publication change "
+                           "operation holds the change tracking coordination "
+                           "lock."),
+                 errhint("Retry after the concurrent operation finishes.")));
+        pgct_reject_registered_state();
 
-        value = SPI_getbinval(tuple, tupdesc, 3, &isnull);
-        cols[i].type_oid = DatumGetObjectId(value);
-        value = SPI_getbinval(tuple, tupdesc, 4, &isnull);
-        cols[i].type_mod = DatumGetInt32(value);
-        value = SPI_getbinval(tuple, tupdesc, 5, &isnull);
-        cols[i].collation_oid = DatumGetObjectId(value);
+        argtypes[0] = OIDOID;
+        values[0] = ObjectIdGetDatum(relid);
+        rc = SPI_execute_with_args(
+            "SELECT a.attnum, a.attname, a.atttypid, a.atttypmod, "
+            "a.attcollation "
+            "FROM pg_catalog.pg_index i "
+            "CROSS JOIN LATERAL pg_catalog.unnest(i.indkey::smallint[]) "
+            "WITH ORDINALITY AS k(attnum, ord) "
+            "JOIN pg_catalog.pg_attribute a "
+            "ON a.attrelid = i.indrelid AND a.attnum = k.attnum "
+            "WHERE i.indrelid = $1 AND i.indisprimary AND i.indisvalid "
+            "AND k.ord <= i.indnkeyatts "
+            "ORDER BY k.ord",
+            1, argtypes, values, NULL, true, 0);
+        if (rc != SPI_OK_SELECT)
+            elog(ERROR, "could not inspect primary key");
 
-        if (pgct_name_is_reserved(cols[i].name))
+        ncols = (int)SPI_processed;
+        if (ncols == 0)
             ereport(ERROR,
+                    (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                     errmsg("relation \"%s\" has no primary key", relname),
+                     errhint("Add a primary key to the table before enabling "
+                             "change tracking.")));
+
+        cols = palloc(sizeof(PgctKeyColumn) * ncols);
+        for (i = 0; i < ncols; i++)
+        {
+            HeapTuple tuple = SPI_tuptable->vals[i];
+            TupleDesc tupdesc = SPI_tuptable->tupdesc;
+            bool isnull;
+            Datum value;
+            char *attname;
+
+            value = SPI_getbinval(tuple, tupdesc, 1, &isnull);
+            cols[i].attnum = DatumGetInt16(value);
+            attname = SPI_getvalue(tuple, tupdesc, 2);
+            if (attname == NULL)
+                elog(ERROR, "primary key column name is null");
+            cols[i].name = pstrdup(attname);
+
+            value = SPI_getbinval(tuple, tupdesc, 3, &isnull);
+            cols[i].type_oid = DatumGetObjectId(value);
+            value = SPI_getbinval(tuple, tupdesc, 4, &isnull);
+            cols[i].type_mod = DatumGetInt32(value);
+            value = SPI_getbinval(tuple, tupdesc, 5, &isnull);
+            cols[i].collation_oid = DatumGetObjectId(value);
+
+            if (pgct_name_is_reserved(cols[i].name))
+                ereport(
+                    ERROR,
                     (errcode(ERRCODE_DUPLICATE_COLUMN),
                      errmsg("primary key column \"%s\" collides with a "
                             "change tracking control column",
@@ -1314,153 +1207,146 @@ static void pgct_enable_internal(Oid relid, bool logical)
                      errhint("Rename the primary key column before enabling "
                              "change tracking.")));
 
-        if (cols[i].attnum <= 0)
-            ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-                            errmsg("primary key of relation \"%s\" uses an "
-                                   "unsupported expression",
-                                   relname)));
+            if (cols[i].attnum <= 0)
+                ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                                errmsg("primary key of relation \"%s\" uses an "
+                                       "unsupported expression",
+                                       relname)));
 
-        cols[i].type_name =
-            format_type_with_typemod(cols[i].type_oid, cols[i].type_mod);
-        cols[i].collation_name =
-            OidIsValid(cols[i].collation_oid)
-                ? generate_collation_name(cols[i].collation_oid)
-                : NULL;
-    }
+            cols[i].type_name =
+                format_type_with_typemod(cols[i].type_oid, cols[i].type_mod);
+            cols[i].collation_name =
+                OidIsValid(cols[i].collation_oid)
+                    ? generate_collation_name(cols[i].collation_oid)
+                    : NULL;
+        }
 
-    order_column = pgct_choose_aux_column(cols, ncols, "_pgct_order");
+        order_column = pgct_choose_aux_column(cols, ncols, "_pgct_order");
 
-    rc = SPI_execute("UPDATE _change_tracking.state "
-                     "SET last_version = last_version + 1, "
-                     "last_tracking_id = last_tracking_id + 1 "
-                     "RETURNING last_version, last_tracking_id",
-                     false, 1);
-    if (rc != SPI_OK_UPDATE_RETURNING || SPI_processed != 1)
-        elog(ERROR, "could not allocate change tracking version");
+        rc = SPI_execute("UPDATE _change_tracking.state "
+                         "SET last_version = last_version + 1, "
+                         "last_tracking_id = last_tracking_id + 1 "
+                         "RETURNING last_version, last_tracking_id",
+                         false, 1);
+        if (rc != SPI_OK_UPDATE_RETURNING || SPI_processed != 1)
+            elog(ERROR, "could not allocate change tracking version");
 
-    {
-        bool isnull;
+        {
+            bool isnull;
 
-        activation_version = DatumGetInt64(SPI_getbinval(
-            SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull));
-        tracking_id = DatumGetInt64(SPI_getbinval(
-            SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 2, &isnull));
-    }
+            activation_version = DatumGetInt64(SPI_getbinval(
+                SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull));
+            tracking_id = DatumGetInt64(SPI_getbinval(
+                SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 2, &isnull));
+        }
 
-    argtypes[0] = OIDOID;
-    values[0] = ObjectIdGetDatum(relid);
-    rc = SPI_execute_with_args(
-        "SELECT tracking_id FROM _change_tracking.relations WHERE relid = $1",
-        1, argtypes, values, NULL, true, 0);
-    if (rc != SPI_OK_SELECT)
-        elog(ERROR, "could not inspect tracked relations");
-    if (SPI_processed > 0)
-        ereport(ERROR,
+        argtypes[0] = OIDOID;
+        values[0] = ObjectIdGetDatum(relid);
+        rc =
+            SPI_execute_with_args("SELECT tracking_id FROM "
+                                  "_change_tracking.relations WHERE relid = $1",
+                                  1, argtypes, values, NULL, true, 0);
+        if (rc != SPI_OK_SELECT)
+            elog(ERROR, "could not inspect tracked relations");
+        if (SPI_processed > 0)
+            ereport(
+                ERROR,
                 (errcode(ERRCODE_DUPLICATE_OBJECT),
                  errmsg("relation \"%s\" is already tracked", relname),
                  errdetail("Change tracking is already enabled for this "
                            "relation."),
                  errhint("Disable change tracking before enabling it again.")));
 
-    pgct_insert_version_row(activation_version);
+        pgct_insert_version_row(activation_version);
 
-    aux_table = psprintf("track_%" PRId64, tracking_id);
-    change_function = psprintf("changes_%" PRId64, tracking_id);
+        aux_table = psprintf("track_%" PRId64, tracking_id);
+        change_function = psprintf("changes_%" PRId64, tracking_id);
 
-    {
-        Oid ins_types[8] = {INT8OID, OIDOID,  TEXTOID, TEXTOID,
-                            INT8OID, TEXTOID, TEXTOID, TEXTOID};
-        Datum ins_values[8];
+        {
+            Oid ins_types[8] = {INT8OID, OIDOID,  TEXTOID, TEXTOID,
+                                INT8OID, TEXTOID, TEXTOID, TEXTOID};
+            Datum ins_values[8];
 
-        ins_values[0] = Int64GetDatum(tracking_id);
-        ins_values[1] = ObjectIdGetDatum(relid);
-        ins_values[2] = CStringGetTextDatum(nspname);
-        ins_values[3] = CStringGetTextDatum(relname);
-        ins_values[4] = Int64GetDatum(activation_version);
-        ins_values[5] = CStringGetTextDatum(aux_table);
-        ins_values[6] = CStringGetTextDatum(change_function);
-        ins_values[7] = CStringGetTextDatum(order_column);
+            ins_values[0] = Int64GetDatum(tracking_id);
+            ins_values[1] = ObjectIdGetDatum(relid);
+            ins_values[2] = CStringGetTextDatum(nspname);
+            ins_values[3] = CStringGetTextDatum(relname);
+            ins_values[4] = Int64GetDatum(activation_version);
+            ins_values[5] = CStringGetTextDatum(aux_table);
+            ins_values[6] = CStringGetTextDatum(change_function);
+            ins_values[7] = CStringGetTextDatum(order_column);
 
-        rc = SPI_execute_with_args(
-            "INSERT INTO _change_tracking.relations "
-            "(tracking_id, relid, schema_name, table_name, base_version, "
-            "aux_table, change_function, order_column) "
-            "VALUES ($1, $2, $3::name, $4::name, $5, $6::name, $7::name, "
-            "$8::name)",
-            8, ins_types, ins_values, NULL, false, 0);
-        if (rc != SPI_OK_INSERT)
-            elog(ERROR, "could not register tracked relation");
-    }
+            rc = SPI_execute_with_args(
+                "INSERT INTO _change_tracking.relations "
+                "(tracking_id, relid, schema_name, table_name, base_version, "
+                "aux_table, change_function, order_column) "
+                "VALUES ($1, $2, $3::name, $4::name, $5, $6::name, $7::name, "
+                "$8::name)",
+                8, ins_types, ins_values, NULL, false, 0);
+            if (rc != SPI_OK_INSERT)
+                elog(ERROR, "could not register tracked relation");
+        }
 
-    for (i = 0; i < ncols; i++)
-    {
-        Oid ins_types[7] = {INT8OID, INT2OID, TEXTOID, INT2OID,
-                            OIDOID,  INT4OID, OIDOID};
-        Datum ins_values[7];
+        for (i = 0; i < ncols; i++)
+        {
+            Oid ins_types[7] = {INT8OID, INT2OID, TEXTOID, INT2OID,
+                                OIDOID,  INT4OID, OIDOID};
+            Datum ins_values[7];
 
-        ins_values[0] = Int64GetDatum(tracking_id);
-        ins_values[1] = Int16GetDatum((int16)(i + 1));
-        ins_values[2] = CStringGetTextDatum(cols[i].name);
-        ins_values[3] = Int16GetDatum(cols[i].attnum);
-        ins_values[4] = ObjectIdGetDatum(cols[i].type_oid);
-        ins_values[5] = Int32GetDatum(cols[i].type_mod);
-        ins_values[6] = ObjectIdGetDatum(cols[i].collation_oid);
+            ins_values[0] = Int64GetDatum(tracking_id);
+            ins_values[1] = Int16GetDatum((int16)(i + 1));
+            ins_values[2] = CStringGetTextDatum(cols[i].name);
+            ins_values[3] = Int16GetDatum(cols[i].attnum);
+            ins_values[4] = ObjectIdGetDatum(cols[i].type_oid);
+            ins_values[5] = Int32GetDatum(cols[i].type_mod);
+            ins_values[6] = ObjectIdGetDatum(cols[i].collation_oid);
 
-        rc = SPI_execute_with_args(
-            "INSERT INTO _change_tracking.key_columns "
-            "(tracking_id, position, column_name, attnum, type_oid, type_mod, "
-            "collation_oid) "
-            "VALUES ($1, $2, $3::name, $4, $5, $6, $7)",
-            7, ins_types, ins_values, NULL, false, 0);
-        if (rc != SPI_OK_INSERT)
-            elog(ERROR, "could not register primary key column");
-    }
+            rc = SPI_execute_with_args(
+                "INSERT INTO _change_tracking.key_columns "
+                "(tracking_id, position, column_name, attnum, type_oid, "
+                "type_mod, "
+                "collation_oid) "
+                "VALUES ($1, $2, $3::name, $4, $5, $6, $7)",
+                7, ins_types, ins_values, NULL, false, 0);
+            if (rc != SPI_OK_INSERT)
+                elog(ERROR, "could not register primary key column");
+        }
 
-    initStringInfo(&ddl);
-    appendStringInfo(&ddl, "CREATE TABLE _change_tracking.%s (",
-                     quote_identifier(aux_table));
-    for (i = 0; i < ncols; i++)
-    {
-        appendStringInfo(&ddl, "%s%s %s", i > 0 ? ", " : "",
-                         quote_identifier(cols[i].name), cols[i].type_name);
-        if (cols[i].collation_name != NULL)
-            appendStringInfo(&ddl, " COLLATE %s", cols[i].collation_name);
-        appendStringInfoString(&ddl, " NOT NULL");
-    }
-    appendStringInfo(&ddl,
-                     ", change_version bigint NOT NULL, "
-                     "change_operation char(1) NOT NULL, %s bigint NOT NULL, "
-                     "CHECK (change_operation IN ('I', 'U', 'D')))",
-                     quote_identifier(order_column));
+        initStringInfo(&ddl);
+        appendStringInfo(&ddl, "CREATE TABLE _change_tracking.%s (",
+                         quote_identifier(aux_table));
+        for (i = 0; i < ncols; i++)
+        {
+            appendStringInfo(&ddl, "%s%s %s", i > 0 ? ", " : "",
+                             quote_identifier(cols[i].name), cols[i].type_name);
+            if (cols[i].collation_name != NULL)
+                appendStringInfo(&ddl, " COLLATE %s", cols[i].collation_name);
+            appendStringInfoString(&ddl, " NOT NULL");
+        }
+        appendStringInfo(
+            &ddl,
+            ", change_version bigint NOT NULL, "
+            "change_operation char(1) NOT NULL, %s bigint NOT NULL, "
+            "CHECK (change_operation IN ('I', 'U', 'D')))",
+            quote_identifier(order_column));
 
-    rc = SPI_execute(ddl.data, false, 0);
-    if (rc != SPI_OK_UTILITY)
-        elog(ERROR, "could not create auxiliary change tracking table");
-
-    {
-        char *add_sql;
-
-        add_sql = psprintf("ALTER EXTENSION pg_change_tracking ADD TABLE "
-                           "_change_tracking.%s",
-                           quote_identifier(aux_table));
-        rc = SPI_execute(add_sql, false, 0);
+        rc = SPI_execute(ddl.data, false, 0);
         if (rc != SPI_OK_UTILITY)
-            elog(ERROR, "could not add auxiliary table to extension");
-    }
+            elog(ERROR, "could not create auxiliary change tracking table");
 
-    pgct_create_typed_objects(relid, cols, ncols, aux_table, order_column,
-                              change_function);
+        {
+            char *add_sql;
 
-    if (logical)
-    {
-        argtypes[0] = INT8OID;
-        values[0] = Int64GetDatum(tracking_id);
-        rc = SPI_execute_with_args(
-            "INSERT INTO _change_tracking.logical_relations (tracking_id) "
-            "VALUES ($1)",
-            1, argtypes, values, NULL, false, 0);
-        if (rc != SPI_OK_INSERT)
-            elog(ERROR, "could not register logical tracked relation");
+            add_sql = psprintf("ALTER EXTENSION pg_change_tracking ADD TABLE "
+                               "_change_tracking.%s",
+                               quote_identifier(aux_table));
+            rc = SPI_execute(add_sql, false, 0);
+            if (rc != SPI_OK_UTILITY)
+                elog(ERROR, "could not add auxiliary table to extension");
+        }
+
+        pgct_create_typed_objects(relid, cols, ncols, aux_table, order_column,
+                                  change_function);
 
         {
             Oid ins_types[2] = {INT8OID, OIDOID};
@@ -1469,7 +1355,7 @@ static void pgct_enable_internal(Oid relid, bool logical)
             ins_values[0] = Int64GetDatum(tracking_id);
             ins_values[1] = ObjectIdGetDatum(relid);
             rc = SPI_execute_with_args(
-                "INSERT INTO _change_tracking.logical_columns "
+                "INSERT INTO _change_tracking.relation_columns "
                 "(tracking_id, position, attnum, column_name, type_oid, "
                 "type_mod, collation_oid, is_key) "
                 "SELECT $1, "
@@ -1484,32 +1370,16 @@ static void pgct_enable_internal(Oid relid, bool logical)
                 "ORDER BY a.attnum",
                 2, ins_types, ins_values, NULL, false, 0);
             if (rc != SPI_OK_INSERT)
-                elog(ERROR, "could not register logical relation columns");
+                elog(ERROR, "could not register relation columns");
         }
+
+        SPI_finish();
     }
-    else
+    PG_FINALLY();
     {
-        trigger_sql =
-            psprintf("CREATE TRIGGER _pgct_capture AFTER INSERT OR UPDATE OR "
-                     "DELETE ON %s "
-                     "FOR EACH ROW EXECUTE FUNCTION _change_tracking.capture()",
-                     qualified_rel);
-        rc = SPI_execute(trigger_sql, false, 0);
-        if (rc != SPI_OK_UTILITY)
-            elog(ERROR, "could not create change tracking trigger");
-
-        trigger_sql =
-            psprintf("CREATE TRIGGER _pgct_no_truncate BEFORE TRUNCATE ON %s "
-                     "FOR EACH STATEMENT EXECUTE FUNCTION "
-                     "_change_tracking.no_truncate()",
-                     qualified_rel);
-        rc = SPI_execute(trigger_sql, false, 0);
-        if (rc != SPI_OK_UTILITY)
-            elog(ERROR, "could not create truncate protection trigger");
+        pgct_internal_ddl_depth--;
     }
-
-    pgct_internal_ddl_depth--;
-    SPI_finish();
+    PG_END_TRY();
 }
 
 Datum pgct_disable(PG_FUNCTION_ARGS)
@@ -1517,8 +1387,6 @@ Datum pgct_disable(PG_FUNCTION_ARGS)
     Oid relid;
     Relation rel;
     char *relname;
-    char *nspname;
-    char *qualified_rel;
     Oid argtypes[1];
     Datum values[1];
     int rc;
@@ -1539,86 +1407,95 @@ Datum pgct_disable(PG_FUNCTION_ARGS)
 
     pgct_check_owner(rel);
     relname = pstrdup(RelationGetRelationName(rel));
-    nspname = pstrdup(get_namespace_name(RelationGetNamespace(rel)));
-    qualified_rel = quote_qualified_identifier(nspname, relname);
     relation_close(rel, NoLock);
 
     pgct_internal_ddl_depth++;
-    if (SPI_connect() != SPI_OK_CONNECT)
-        elog(ERROR, "could not connect to SPI");
-
-    rc = SPI_execute(
-        "SELECT last_version FROM _change_tracking.state FOR UPDATE", false, 1);
-    if (rc != SPI_OK_SELECT || SPI_processed != 1)
-        elog(ERROR, "could not lock change tracking state");
-
-    argtypes[0] = OIDOID;
-    values[0] = ObjectIdGetDatum(relid);
-    rc = SPI_execute_with_args(
-        "SELECT tracking_id, aux_table, change_function "
-        "FROM _change_tracking.relations WHERE relid = $1",
-        1, argtypes, values, NULL, true, 0);
-    if (rc != SPI_OK_SELECT)
-        elog(ERROR, "could not inspect tracked relation");
-    if (SPI_processed == 0)
-        ereport(ERROR,
-                (errcode(ERRCODE_UNDEFINED_OBJECT),
-                 errmsg("relation \"%s\" is not tracked", relname),
-                 errhint("Enable change tracking before disabling it.")));
-
+    PG_TRY();
     {
-        HeapTuple tuple = SPI_tuptable->vals[0];
-        TupleDesc tupdesc = SPI_tuptable->tupdesc;
-        bool isnull;
-        char *value;
+        if (SPI_connect() != SPI_OK_CONNECT)
+            elog(ERROR, "could not connect to SPI");
 
-        tracking_id = DatumGetInt64(SPI_getbinval(tuple, tupdesc, 1, &isnull));
-        value = SPI_getvalue(tuple, tupdesc, 2);
-        if (value == NULL)
-            elog(ERROR, "auxiliary table name is null");
-        aux_table = pstrdup(value);
-        value = SPI_getvalue(tuple, tupdesc, 3);
-        if (value == NULL)
-            elog(ERROR, "tracking function name is null");
-        change_function = pstrdup(value);
+        if (!pgct_try_lock_registration(false))
+            ereport(
+                ERROR,
+                (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                 errmsg("cannot change tracked relations while another change "
+                        "tracking administrative operation is in progress"),
+                 errdetail("A bootstrap, registration or publication change "
+                           "operation holds the change tracking coordination "
+                           "lock."),
+                 errhint("Retry after the concurrent operation finishes.")));
+        pgct_reject_registered_state();
+
+        rc = SPI_execute(
+            "SELECT last_version FROM _change_tracking.state FOR UPDATE", false,
+            1);
+        if (rc != SPI_OK_SELECT || SPI_processed != 1)
+            elog(ERROR, "could not lock change tracking state");
+
+        argtypes[0] = OIDOID;
+        values[0] = ObjectIdGetDatum(relid);
+        rc = SPI_execute_with_args(
+            "SELECT tracking_id, aux_table, change_function "
+            "FROM _change_tracking.relations WHERE relid = $1",
+            1, argtypes, values, NULL, true, 0);
+        if (rc != SPI_OK_SELECT)
+            elog(ERROR, "could not inspect tracked relation");
+        if (SPI_processed == 0)
+            ereport(ERROR,
+                    (errcode(ERRCODE_UNDEFINED_OBJECT),
+                     errmsg("relation \"%s\" is not tracked", relname),
+                     errhint("Enable change tracking before disabling it.")));
+
+        {
+            HeapTuple tuple = SPI_tuptable->vals[0];
+            TupleDesc tupdesc = SPI_tuptable->tupdesc;
+            bool isnull;
+            char *value;
+
+            tracking_id =
+                DatumGetInt64(SPI_getbinval(tuple, tupdesc, 1, &isnull));
+            value = SPI_getvalue(tuple, tupdesc, 2);
+            if (value == NULL)
+                elog(ERROR, "auxiliary table name is null");
+            aux_table = pstrdup(value);
+            value = SPI_getvalue(tuple, tupdesc, 3);
+            if (value == NULL)
+                elog(ERROR, "tracking function name is null");
+            change_function = pstrdup(value);
+        }
+
+        pgct_drop_tracking_objects(change_function);
+
+        sql = psprintf("ALTER EXTENSION pg_change_tracking DROP TABLE "
+                       "_change_tracking.%s",
+                       quote_identifier(aux_table));
+        rc = SPI_execute(sql, false, 0);
+        if (rc != SPI_OK_UTILITY)
+            elog(ERROR, "could not remove auxiliary table from extension");
+
+        sql = psprintf("DROP TABLE _change_tracking.%s",
+                       quote_identifier(aux_table));
+        rc = SPI_execute(sql, false, 0);
+        if (rc != SPI_OK_UTILITY)
+            elog(ERROR, "could not drop auxiliary change tracking table");
+
+        argtypes[0] = INT8OID;
+        values[0] = Int64GetDatum(tracking_id);
+        rc = SPI_execute_with_args(
+            "DELETE FROM _change_tracking.relations WHERE tracking_id = $1", 1,
+            argtypes, values, NULL, false, 0);
+        if (rc != SPI_OK_DELETE)
+            elog(ERROR, "could not remove tracked relation");
+
+        SPI_finish();
     }
+    PG_FINALLY();
+    {
+        pgct_internal_ddl_depth--;
+    }
+    PG_END_TRY();
 
-    sql = psprintf("DROP TRIGGER IF EXISTS _pgct_capture ON %s", qualified_rel);
-    rc = SPI_execute(sql, false, 0);
-    if (rc != SPI_OK_UTILITY)
-        elog(ERROR, "could not drop change tracking trigger");
-
-    sql = psprintf("DROP TRIGGER IF EXISTS _pgct_no_truncate ON %s",
-                   qualified_rel);
-    rc = SPI_execute(sql, false, 0);
-    if (rc != SPI_OK_UTILITY)
-        elog(ERROR, "could not drop truncate protection trigger");
-
-    pgct_drop_tracking_objects(change_function);
-
-    sql = psprintf("ALTER EXTENSION pg_change_tracking DROP TABLE "
-                   "_change_tracking.%s",
-                   quote_identifier(aux_table));
-    rc = SPI_execute(sql, false, 0);
-    if (rc != SPI_OK_UTILITY)
-        elog(ERROR, "could not remove auxiliary table from extension");
-
-    sql =
-        psprintf("DROP TABLE _change_tracking.%s", quote_identifier(aux_table));
-    rc = SPI_execute(sql, false, 0);
-    if (rc != SPI_OK_UTILITY)
-        elog(ERROR, "could not drop auxiliary change tracking table");
-
-    argtypes[0] = INT8OID;
-    values[0] = Int64GetDatum(tracking_id);
-    rc = SPI_execute_with_args(
-        "DELETE FROM _change_tracking.relations WHERE tracking_id = $1", 1,
-        argtypes, values, NULL, false, 0);
-    if (rc != SPI_OK_DELETE)
-        elog(ERROR, "could not remove tracked relation");
-
-    pgct_internal_ddl_depth--;
-    SPI_finish();
     PG_RETURN_VOID();
 }
 
@@ -1821,6 +1698,7 @@ Datum pgct_current_version(PG_FUNCTION_ARGS)
 
     if (SPI_connect() != SPI_OK_CONNECT)
         elog(ERROR, "could not connect to SPI");
+    pgct_require_ready_state_spi();
     version = pgct_get_current_version_spi();
     SPI_finish();
     PG_RETURN_INT64(version);
@@ -1845,6 +1723,7 @@ Datum pgct_min_valid_version(PG_FUNCTION_ARGS)
     pgct_find_tracking_relation(relid, &relname, &base_version,
                                 &cleaned_through);
     pgct_assert_readable(relid, relname);
+    pgct_require_ready_state_spi();
     result = base_version > cleaned_through ? base_version : cleaned_through;
     SPI_finish();
     PG_RETURN_INT64(result);
@@ -1875,6 +1754,7 @@ Datum pgct_validate_read(PG_FUNCTION_ARGS)
     pgct_find_tracking_relation(relid, &relname, &base_version,
                                 &cleaned_through);
     pgct_assert_readable(relid, relname);
+    pgct_require_ready_state_spi();
 
     if (since_version < 0)
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),

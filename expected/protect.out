@@ -24,27 +24,7 @@ INSERT INTO public.protect_t VALUES (2, 'two');
 SELECT change_tracking.current_version() AS initial_version;
  initial_version 
 -----------------
-               2
-(1 row)
-
-SELECT public.pgct_expect_error(
-    'TRUNCATE public.protect_t') AS truncate_tracked;
- truncate_tracked 
-------------------
- 0A000
-(1 row)
-
-SELECT public.pgct_expect_error(
-    'TRUNCATE public.protect_t, public.protect_untracked') AS truncate_multi;
- truncate_multi 
-----------------
- 0A000
-(1 row)
-
-SELECT count(*) AS rows_after_truncate_failures FROM public.protect_t;
- rows_after_truncate_failures 
-------------------------------
-                            2
+               1
 (1 row)
 
 SELECT public.pgct_expect_error(
@@ -102,30 +82,6 @@ SELECT public.pgct_expect_error(
 (1 row)
 
 SELECT public.pgct_expect_error(
-    'ALTER TABLE public.protect_t DISABLE TRIGGER _pgct_capture')
-    AS disable_capture_trigger;
- disable_capture_trigger 
--------------------------
- 0A000
-(1 row)
-
-SELECT public.pgct_expect_error(
-    'DROP TRIGGER _pgct_capture ON public.protect_t')
-    AS drop_capture_trigger;
- drop_capture_trigger 
-----------------------
- 0A000
-(1 row)
-
-SELECT public.pgct_expect_error(
-    'ALTER TABLE public.protect_t DISABLE TRIGGER _pgct_no_truncate')
-    AS disable_truncate_trigger;
- disable_truncate_trigger 
---------------------------
- 0A000
-(1 row)
-
-SELECT public.pgct_expect_error(
     'ALTER TABLE public.protect_t ENABLE ROW LEVEL SECURITY')
     AS enable_rls;
  enable_rls 
@@ -146,28 +102,18 @@ SELECT count(*) AS tracked_after_errors FROM change_tracking.tracked_relations;
                     1
 (1 row)
 
-SELECT count(*) AS capture_triggers
+SELECT count(*) AS source_triggers
 FROM pg_trigger
-WHERE tgrelid = 'public.protect_t'::regclass
-  AND tgname = '_pgct_capture' AND NOT tgisinternal;
- capture_triggers 
-------------------
-                1
-(1 row)
-
-SELECT count(*) AS truncate_triggers
-FROM pg_trigger
-WHERE tgrelid = 'public.protect_t'::regclass
-  AND tgname = '_pgct_no_truncate' AND NOT tgisinternal;
- truncate_triggers 
--------------------
-                 1
+WHERE tgrelid = 'public.protect_t'::regclass AND NOT tgisinternal;
+ source_triggers 
+-----------------
+               0
 (1 row)
 
 SELECT change_tracking.current_version() AS version_after_errors;
  version_after_errors 
 ----------------------
-                    2
+                    1
 (1 row)
 
 ALTER TABLE public.protect_t ADD COLUMN extra integer;
@@ -180,17 +126,15 @@ INSERT INTO public.protect_t (id, v2, extra) VALUES (3, 'three', 9);
 SELECT change_tracking.current_version() AS version_after_allowed_ddl;
  version_after_allowed_ddl 
 ---------------------------
-                         4
+                         1
 (1 row)
 
-SELECT id, change_version, change_operation
-FROM change_tracking.changes_1(2)
-ORDER BY id;
- id | change_version | change_operation 
-----+----------------+------------------
-  2 |              3 | U
-  3 |              4 | I
-(2 rows)
+SELECT count(*) AS changes_after_allowed_ddl
+FROM change_tracking.changes_1(1);
+ changes_after_allowed_ddl 
+---------------------------
+                         0
+(1 row)
 
 CREATE TABLE protect_schema.pt (id integer PRIMARY KEY);
 SELECT change_tracking.enable('protect_schema.pt');
@@ -226,7 +170,7 @@ WHERE relation = 'protect_schema.pt'::regclass;
 SELECT change_tracking.current_version() AS old_checkpoint;
  old_checkpoint 
 ----------------
-              5
+              2
 (1 row)
 
 SELECT change_tracking.disable('public.protect_t');
@@ -244,18 +188,18 @@ SELECT change_tracking.enable('public.protect_t');
 SELECT change_tracking.current_version() AS reactivation_version;
  reactivation_version 
 ----------------------
-                    6
+                    3
 (1 row)
 
 SELECT change_tracking.min_valid_version('public.protect_t')
        AS reactivation_min_valid;
  reactivation_min_valid 
 ------------------------
-                      6
+                      3
 (1 row)
 
 SELECT public.pgct_expect_error(
-    'SELECT * FROM change_tracking.changes_3(5)')
+    'SELECT * FROM change_tracking.changes_3(2)')
     AS expired_after_reenable;
  expired_after_reenable 
 ------------------------
@@ -279,11 +223,11 @@ SELECT change_tracking.enable('public.protect_t');
 SELECT change_tracking.current_version() AS recreate_version;
  recreate_version 
 ------------------
-                7
+                4
 (1 row)
 
 SELECT public.pgct_expect_error(
-    'SELECT * FROM change_tracking.changes_4(5)')
+    'SELECT * FROM change_tracking.changes_4(2)')
     AS expired_after_recreate;
  expired_after_recreate 
 ------------------------
@@ -303,20 +247,26 @@ SELECT change_tracking.enable(
  
 (1 row)
 
+BEGIN;
 INSERT INTO "unsafe;schema"."Odd ""Table""; --" VALUES (1, 'a');
-UPDATE "unsafe;schema"."Odd ""Table""; --" SET val = 'b' WHERE "pk; --" = 1;
+INSERT INTO _change_tracking.versions (version) VALUES (6);
+UPDATE _change_tracking.state SET last_version = 6;
+INSERT INTO _change_tracking.track_5
+    ("pk; --", change_version, change_operation, _pgct_order)
+VALUES (1, 6, 'U', 1);
+COMMIT;
 SELECT change_tracking.current_version() AS malicious_version;
  malicious_version 
 -------------------
-                10
+                 6
 (1 row)
 
 SELECT "pk; --", change_version, change_operation
-FROM change_tracking.changes_5(9)
+FROM change_tracking.changes_5(5)
 ORDER BY "pk; --";
  pk; -- | change_version | change_operation 
 --------+----------------+------------------
-      1 |             10 | U
+      1 |              6 | U
 (1 row)
 
 SELECT change_tracking.disable(
@@ -350,18 +300,11 @@ SELECT count(*) AS tracked FROM change_tracking.tracked_relations;
        0
 (1 row)
 
-SELECT count(*) AS capture_triggers
-FROM pg_trigger WHERE tgname = '_pgct_capture' AND NOT tgisinternal;
- capture_triggers 
-------------------
-                0
-(1 row)
-
-SELECT count(*) AS truncate_triggers
-FROM pg_trigger WHERE tgname = '_pgct_no_truncate' AND NOT tgisinternal;
- truncate_triggers 
--------------------
-                 0
+SELECT count(*) AS source_triggers
+FROM pg_trigger WHERE NOT tgisinternal;
+ source_triggers 
+-----------------
+               0
 (1 row)
 
 SELECT count(*) AS tracking_functions

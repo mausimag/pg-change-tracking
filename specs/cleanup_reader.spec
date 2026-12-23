@@ -30,9 +30,27 @@ step "r2_expired" { SELECT * FROM change_tracking.changes_1(2); }
 step "r2_rollback" { ROLLBACK; }
 
 session "cleaner"
-step "c_seed_insert" { INSERT INTO public.iso_cleanup VALUES (1, 'a'); }
-step "c_seed_update1" { UPDATE public.iso_cleanup SET v = 'b' WHERE id = 1; }
-step "c_seed_update2" { UPDATE public.iso_cleanup SET v = 'c' WHERE id = 1; }
+step "c_seed_insert" {
+  WITH v AS (INSERT INTO _change_tracking.versions (version) VALUES (2)),
+       u AS (UPDATE _change_tracking.state SET last_version = 2)
+  INSERT INTO _change_tracking.track_1
+      (id, change_version, change_operation, _pgct_order)
+  VALUES (1, 2, 'I', 1);
+}
+step "c_seed_update1" {
+  WITH v AS (INSERT INTO _change_tracking.versions (version) VALUES (3)),
+       u AS (UPDATE _change_tracking.state SET last_version = 3)
+  INSERT INTO _change_tracking.track_1
+      (id, change_version, change_operation, _pgct_order)
+  VALUES (1, 3, 'U', 1);
+}
+step "c_seed_update2" {
+  WITH v AS (INSERT INTO _change_tracking.versions (version) VALUES (4)),
+       u AS (UPDATE _change_tracking.state SET last_version = 4)
+  INSERT INTO _change_tracking.track_1
+      (id, change_version, change_operation, _pgct_order)
+  VALUES (1, 4, 'U', 1);
+}
 step "c_seed_age" { UPDATE _change_tracking.versions SET committed_at = now() - interval '2 hours' WHERE version IN (1, 2, 3); }
 step "c_cleanup" { SELECT change_tracking.cleanup(); }
 step "c_state" { SELECT cleaned_through FROM _change_tracking.state; }

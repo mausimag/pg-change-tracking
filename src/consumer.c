@@ -1,8 +1,8 @@
 /*
- * Experimental logical-decoding consumer for pg-change-tracking.
+ * Logical-decoding consumer for pg-change-tracking.
  *
- * This is a prototype, not part of the extension installation. It uses the
- * built-in pgoutput plugin and libpq only.
+ * This is a standalone executable, not part of the extension installation. It
+ * uses the built-in pgoutput plugin and libpq only.
  */
 #define _POSIX_C_SOURCE 200809L
 
@@ -36,6 +36,7 @@
 #define BATCH_IDLE_MS 5
 #define BATCH_LARGE_EVENTS 1000
 #define EVENT_CHUNK_MAX 2000
+#define BOOTSTRAP_LOCK_KEY_SQL "8099551806316769135"
 
 typedef struct Options
 {
@@ -250,7 +251,7 @@ static void *xmalloc(size_t size)
 
     if (ptr == NULL)
     {
-        fprintf(stderr, "pgct_logical_consumer: out of memory\n");
+        fprintf(stderr, "pgct_consumer: out of memory\n");
         exit(1);
     }
     return ptr;
@@ -295,8 +296,7 @@ static int64_t client_time_usec(void)
 
     if (clock_gettime(CLOCK_REALTIME, &ts) != 0)
         return 0;
-    return (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000 -
-           EPOCH_2000_USEC;
+    return (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000 - EPOCH_2000_USEC;
 }
 
 static uint64_t parse_lsn(const char *text)
@@ -394,8 +394,7 @@ static bool read_u32(Reader *r, uint32_t *out)
     }
     *out = ((uint32_t)r->data[r->pos] << 24) |
            ((uint32_t)r->data[r->pos + 1] << 16) |
-           ((uint32_t)r->data[r->pos + 2] << 8) |
-           (uint32_t)r->data[r->pos + 3];
+           ((uint32_t)r->data[r->pos + 2] << 8) | (uint32_t)r->data[r->pos + 3];
     r->pos += 4;
     return true;
 }
@@ -459,8 +458,7 @@ static bool ensure_message_consumed(Reader *r, const char *what)
 {
     if (r->pos != r->len)
     {
-        set_error("%s message has %zu trailing bytes", what,
-                  r->len - r->pos);
+        set_error("%s message has %zu trailing bytes", what, r->len - r->pos);
         return false;
     }
     return true;
@@ -511,7 +509,7 @@ static bool parse_conninfo_keywords(const char *conninfo, bool replication,
         j++;
     }
     keys[j] = xstrdup("application_name");
-    values[j] = xstrdup("pgct_logical_consumer");
+    values[j] = xstrdup("pgct_consumer");
     j++;
     if (replication)
     {
@@ -591,12 +589,11 @@ static PGresult *sql_exec(PGconn *conn, const char *sql, char *errbuf,
 
 static PGresult *sql_exec_params(PGconn *conn, const char *sql, int nparams,
                                  const Oid *param_types,
-                                 const char *const *param_values,
-                                 char *errbuf, size_t errsize)
+                                 const char *const *param_values, char *errbuf,
+                                 size_t errsize)
 {
-    PGresult *res =
-        PQexecParams(conn, sql, nparams, param_types, param_values, NULL, NULL,
-                     0);
+    PGresult *res = PQexecParams(conn, sql, nparams, param_types, param_values,
+                                 NULL, NULL, 0);
     ExecStatusType status = PQresultStatus(res);
 
     if (status != PGRES_COMMAND_OK && status != PGRES_TUPLES_OK)
@@ -621,7 +618,7 @@ static char *sql_quote_ident(PGconn *conn, const char *ident)
 
     if (quoted == NULL)
     {
-        fprintf(stderr, "pgct_logical_consumer: could not quote identifier\n");
+        fprintf(stderr, "pgct_consumer: could not quote identifier\n");
         exit(1);
     }
     return quoted;
@@ -651,13 +648,12 @@ static char *build_compare_sql(PGconn *conn, RelationDef *rel)
         if (i > 0)
             used += (size_t)snprintf(sql + used, cap - used, " AND ");
         if (rel->keys[i].collation_sql != NULL)
-            used += (size_t)snprintf(sql + used, cap - used,
-                                     "$%d COLLATE %s = $%d COLLATE %s", left,
-                                     rel->keys[i].collation_sql, right,
-                                     rel->keys[i].collation_sql);
+            used += (size_t)snprintf(
+                sql + used, cap - used, "$%d COLLATE %s = $%d COLLATE %s", left,
+                rel->keys[i].collation_sql, right, rel->keys[i].collation_sql);
         else
-            used += (size_t)snprintf(sql + used, cap - used,
-                                     "$%d = $%d", left, right);
+            used += (size_t)snprintf(sql + used, cap - used, "$%d = $%d", left,
+                                     right);
     }
     return sql;
 }
@@ -676,8 +672,7 @@ static char *build_array_insert_sql(PGconn *conn, RelationDef *rel)
         cap += strlen(rel->keys[i].name) * 2 +
                strlen(rel->keys[i].array_type_name) + 64;
     sql = xmalloc(cap);
-    used = (size_t)snprintf(sql, cap, "INSERT INTO _change_tracking.%s (",
-                            aux);
+    used = (size_t)snprintf(sql, cap, "INSERT INTO _change_tracking.%s (", aux);
     for (i = 0; i < rel->nkeys; i++)
     {
         char *col = sql_quote_ident(conn, rel->keys[i].name);
@@ -692,10 +687,9 @@ static char *build_array_insert_sql(PGconn *conn, RelationDef *rel)
                              order);
     for (i = 0; i < rel->nkeys; i++)
     {
-        used += (size_t)snprintf(sql + used, cap - used,
-                                 "%spg_catalog.unnest($%d::%s)",
-                                 i > 0 ? ", " : "", p++,
-                                 rel->keys[i].array_type_name);
+        used += (size_t)snprintf(
+            sql + used, cap - used, "%spg_catalog.unnest($%d::%s)",
+            i > 0 ? ", " : "", p++, rel->keys[i].array_type_name);
     }
     {
         int p_version = p++;
@@ -773,8 +767,6 @@ static RelationDef *load_relations(PGconn *sql, int *out_nrels, char *errbuf,
                    "r.aux_table::text, r.order_column::text, "
                    "r.change_function::text "
                    "FROM _change_tracking.relations r "
-                   "JOIN _change_tracking.logical_relations lr "
-                   "ON lr.tracking_id = r.tracking_id "
                    "ORDER BY r.tracking_id",
                    errbuf, errsize);
     if (res == NULL)
@@ -782,7 +774,7 @@ static RelationDef *load_relations(PGconn *sql, int *out_nrels, char *errbuf,
     if (PQntuples(res) == 0)
     {
         snprintf(errbuf, errsize,
-                 "no relations registered with change_tracking.enable_logical");
+                 "no relations registered with change_tracking.enable");
         PQclear(res);
         return NULL;
     }
@@ -792,7 +784,8 @@ static RelationDef *load_relations(PGconn *sql, int *out_nrels, char *errbuf,
     for (i = 0; i < nrels; i++)
     {
         RelationDef *rel = &rels[i];
-        int64_t tracking_id = parse_i64_text(PQgetvalue(res, i, 0), "tracking_id");
+        int64_t tracking_id =
+            parse_i64_text(PQgetvalue(res, i, 0), "tracking_id");
         uint32_t relid = parse_u32_text(PQgetvalue(res, i, 1), "relation oid");
         char idbuf[32];
         Oid param_types[1] = {OID_INT8};
@@ -850,25 +843,31 @@ static RelationDef *load_relations(PGconn *sql, int *out_nrels, char *errbuf,
         {
             KeyDef *key = &rel->keys[j];
 
-            key->position = (int)parse_i64_text(PQgetvalue(sub, j, 0), "key position");
-            key->attnum = (int)parse_i64_text(PQgetvalue(sub, j, 1), "key attnum");
+            key->position =
+                (int)parse_i64_text(PQgetvalue(sub, j, 0), "key position");
+            key->attnum =
+                (int)parse_i64_text(PQgetvalue(sub, j, 1), "key attnum");
             key->name = result_get_copy(sub, j, 2);
-            key->type_oid = parse_u32_text(PQgetvalue(sub, j, 3), "key type oid");
-            key->type_mod = (int32_t)parse_i64_text(PQgetvalue(sub, j, 4), "key typmod");
-            key->collation_oid = parse_u32_text(PQgetvalue(sub, j, 5), "key collation oid");
+            key->type_oid =
+                parse_u32_text(PQgetvalue(sub, j, 3), "key type oid");
+            key->type_mod =
+                (int32_t)parse_i64_text(PQgetvalue(sub, j, 4), "key typmod");
+            key->collation_oid =
+                parse_u32_text(PQgetvalue(sub, j, 5), "key collation oid");
             key->type_name = result_get_copy(sub, j, 6);
             key->collation_sql = result_get_copy(sub, j, 7);
-            key->array_type_oid = parse_u32_text(PQgetvalue(sub, j, 8), "key array type oid");
+            key->array_type_oid =
+                parse_u32_text(PQgetvalue(sub, j, 8), "key array type oid");
             key->array_type_name = result_get_copy(sub, j, 9);
         }
         PQclear(sub);
 
         sub = sql_exec_params(
             sql,
-            "SELECT lc.attnum::text, lc.column_name::text, lc.type_oid::text, "
-            "lc.type_mod::text, lc.collation_oid::text, lc.is_key "
-            "FROM _change_tracking.logical_columns lc "
-            "WHERE lc.tracking_id = $1 ORDER BY lc.position",
+            "SELECT rc.attnum::text, rc.column_name::text, rc.type_oid::text, "
+            "rc.type_mod::text, rc.collation_oid::text, rc.is_key "
+            "FROM _change_tracking.relation_columns rc "
+            "WHERE rc.tracking_id = $1 ORDER BY rc.position",
             1, param_types, param_values, errbuf, errsize);
         if (sub == NULL)
         {
@@ -885,11 +884,15 @@ static RelationDef *load_relations(PGconn *sql, int *out_nrels, char *errbuf,
         {
             ColumnDef *col = &rel->cols[j];
 
-            col->attnum = (int)parse_i64_text(PQgetvalue(sub, j, 0), "column attnum");
+            col->attnum =
+                (int)parse_i64_text(PQgetvalue(sub, j, 0), "column attnum");
             col->name = result_get_copy(sub, j, 1);
-            col->type_oid = parse_u32_text(PQgetvalue(sub, j, 2), "column type oid");
-            col->type_mod = (int32_t)parse_i64_text(PQgetvalue(sub, j, 3), "column typmod");
-            col->collation_oid = parse_u32_text(PQgetvalue(sub, j, 4), "column collation oid");
+            col->type_oid =
+                parse_u32_text(PQgetvalue(sub, j, 2), "column type oid");
+            col->type_mod =
+                (int32_t)parse_i64_text(PQgetvalue(sub, j, 3), "column typmod");
+            col->collation_oid =
+                parse_u32_text(PQgetvalue(sub, j, 4), "column collation oid");
             col->is_key = (PQgetvalue(sub, j, 5)[0] == 't');
         }
         PQclear(sub);
@@ -913,13 +916,14 @@ static SlotInfo *get_slot_info(PGconn *sql, const char *slot_name, char *errbuf,
     PGresult *res;
     SlotInfo *info;
 
-    res = sql_exec_params(sql,
-                          "SELECT slot_name::text, plugin::text, slot_type::text, "
-                          "database::text, active, restart_lsn::text, "
-                          "confirmed_flush_lsn::text, wal_status::text, "
-                          "invalidation_reason::text "
-                          "FROM pg_replication_slots WHERE slot_name = $1",
-                          1, param_types, param_values, errbuf, errsize);
+    res = sql_exec_params(
+        sql,
+        "SELECT slot_name::text, plugin::text, slot_type::text, "
+        "database::text, active, restart_lsn::text, "
+        "confirmed_flush_lsn::text, wal_status::text, "
+        "invalidation_reason::text "
+        "FROM pg_replication_slots WHERE slot_name = $1",
+        1, param_types, param_values, errbuf, errsize);
     if (res == NULL)
         return NULL;
     info = xmalloc(sizeof(SlotInfo));
@@ -966,17 +970,17 @@ static bool validate_publication_and_catalog(PGconn *sql,
     int i;
     int j;
 
-    res = sql_exec_params(
-        sql,
-        "SELECT pubname::text, puballtables, pubinsert, "
-        "pubupdate, pubdelete, pubtruncate "
-        "FROM pg_publication WHERE pubname = $1",
-        1, text_type, pub_param, errbuf, errsize);
+    res = sql_exec_params(sql,
+                          "SELECT pubname::text, puballtables, pubinsert, "
+                          "pubupdate, pubdelete, pubtruncate "
+                          "FROM pg_publication WHERE pubname = $1",
+                          1, text_type, pub_param, errbuf, errsize);
     if (res == NULL)
         return false;
     if (PQntuples(res) != 1)
     {
-        snprintf(errbuf, errsize, "publication \"%s\" does not exist", publication);
+        snprintf(errbuf, errsize, "publication \"%s\" does not exist",
+                 publication);
         PQclear(res);
         return false;
     }
@@ -1128,7 +1132,8 @@ static bool validate_publication_and_catalog(PGconn *sql,
             "SELECT a.attnum::text, a.attname::text, a.atttypid::text, "
             "a.atttypmod::text, a.attcollation::text "
             "FROM pg_catalog.pg_attribute a "
-            "WHERE a.attrelid = $1::oid AND a.attnum > 0 AND NOT a.attisdropped "
+            "WHERE a.attrelid = $1::oid AND a.attnum > 0 AND NOT "
+            "a.attisdropped "
             "AND a.attgenerated = '' ORDER BY a.attnum",
             1, (const Oid[]){OID_TEXT}, (const char *const[]){relidbuf}, errbuf,
             errsize);
@@ -1146,11 +1151,15 @@ static bool validate_publication_and_catalog(PGconn *sql,
         {
             ColumnDef *col = &rel->cols[j];
             int attnum = (int)parse_i64_text(PQgetvalue(res, j, 0), "attnum");
-            uint32_t type_oid = parse_u32_text(PQgetvalue(res, j, 2), "type oid");
-            int32_t type_mod = (int32_t)parse_i64_text(PQgetvalue(res, j, 3), "typmod");
-            uint32_t coll = parse_u32_text(PQgetvalue(res, j, 4), "collation oid");
+            uint32_t type_oid =
+                parse_u32_text(PQgetvalue(res, j, 2), "type oid");
+            int32_t type_mod =
+                (int32_t)parse_i64_text(PQgetvalue(res, j, 3), "typmod");
+            uint32_t coll =
+                parse_u32_text(PQgetvalue(res, j, 4), "collation oid");
 
-            if (attnum != col->attnum || strcmp(PQgetvalue(res, j, 1), col->name) != 0 ||
+            if (attnum != col->attnum ||
+                strcmp(PQgetvalue(res, j, 1), col->name) != 0 ||
                 type_oid != col->type_oid || type_mod != col->type_mod ||
                 coll != col->collation_oid)
             {
@@ -1254,12 +1263,12 @@ static bool validate_publication_and_catalog(PGconn *sql,
                     break;
                 }
             }
-            if (found < 0 || rel->cols[found].type_oid != rel->keys[j].type_oid ||
+            if (found < 0 ||
+                rel->cols[found].type_oid != rel->keys[j].type_oid ||
                 rel->cols[found].type_mod != rel->keys[j].type_mod ||
                 rel->cols[found].collation_oid != rel->keys[j].collation_oid)
             {
-                snprintf(errbuf, errsize,
-                         "logical key metadata mismatch for %s.%s",
+                snprintf(errbuf, errsize, "key metadata mismatch for %s.%s",
                          rel->schema_name, rel->table_name);
                 return false;
             }
@@ -1282,34 +1291,37 @@ static bool load_durable_state(PGconn *sql, DurableState *state, char *errbuf,
                    "last_applied_commit_lsn::text, last_applied_end_lsn::text, "
                    "applied_transactions::text, applied_events::text, status, "
                    "invalid_reason "
-                   "FROM _change_tracking.logical_state WHERE singleton",
+                   "FROM _change_tracking.consumer_state WHERE singleton",
                    errbuf, errsize);
     if (res == NULL)
         return false;
     if (PQntuples(res) != 1)
     {
         snprintf(errbuf, errsize,
-                 "logical state is not initialized; run bootstrap before "
+                 "consumer state is not initialized; run bootstrap before "
                  "starting the consumer");
         PQclear(res);
         return false;
     }
     state->generation = result_get_copy(res, 0, 0);
-    state->system_identifier = parse_i64_text(PQgetvalue(res, 0, 1), "system_identifier");
+    state->system_identifier =
+        parse_i64_text(PQgetvalue(res, 0, 1), "system_identifier");
     state->database_oid = parse_u32_text(PQgetvalue(res, 0, 2), "database_oid");
     state->database_name = result_get_copy(res, 0, 3);
     state->slot_name = result_get_copy(res, 0, 4);
     state->publication_name = result_get_copy(res, 0, 5);
     state->plugin = result_get_copy(res, 0, 6);
     state->consistent_point = parse_lsn(PQgetvalue(res, 0, 7));
-    state->initial_version = parse_i64_text(PQgetvalue(res, 0, 8), "initial_version");
+    state->initial_version =
+        parse_i64_text(PQgetvalue(res, 0, 8), "initial_version");
     state->last_applied_version =
         parse_i64_text(PQgetvalue(res, 0, 9), "last_applied_version");
     state->last_applied_commit_lsn = parse_lsn(PQgetvalue(res, 0, 10));
     state->last_applied_end_lsn = parse_lsn(PQgetvalue(res, 0, 11));
     state->applied_transactions =
         parse_i64_text(PQgetvalue(res, 0, 12), "applied_transactions");
-    state->applied_events = parse_i64_text(PQgetvalue(res, 0, 13), "applied_events");
+    state->applied_events =
+        parse_i64_text(PQgetvalue(res, 0, 13), "applied_events");
     state->status = result_get_copy(res, 0, 14);
     state->invalid_reason = result_get_copy(res, 0, 15);
     PQclear(res);
@@ -1324,7 +1336,8 @@ static bool load_durable_state(PGconn *sql, DurableState *state, char *errbuf,
         state->applied_transactions == INT64_MIN ||
         state->applied_events == INT64_MIN)
     {
-        snprintf(errbuf, errsize, "%s", g_err[0] ? g_err : "invalid logical state");
+        snprintf(errbuf, errsize, "%s",
+                 g_err[0] ? g_err : "invalid consumer state");
         return false;
     }
     return true;
@@ -1409,9 +1422,9 @@ static bool extract_key_values(RelationDef *rel, TupleVal *vals,
         tv = &vals[idx];
         if (tv->kind != 't')
         {
-            set_error("%s: key column \"%s\" of %s.%s is missing or unavailable",
-                      context, rel->keys[i].name, rel->schema_name,
-                      rel->table_name);
+            set_error(
+                "%s: key column \"%s\" of %s.%s is missing or unavailable",
+                context, rel->keys[i].name, rel->schema_name, rel->table_name);
             return false;
         }
         if ((size_t)tv->len + 1 > SIZE_MAX - total)
@@ -1513,8 +1526,7 @@ static void shared_init(Shared *shared)
     shared->queue = xmalloc((size_t)shared->cap * sizeof(Cmd));
     if (pipe(fds) != 0)
     {
-        fprintf(stderr, "pgct_logical_consumer: pipe failed: %s\n",
-                strerror(errno));
+        fprintf(stderr, "pgct_consumer: pipe failed: %s\n", strerror(errno));
         exit(1);
     }
     fcntl(fds[0], F_SETFL, O_NONBLOCK);
@@ -1709,18 +1721,17 @@ static void mark_state_invalid(PGconn *sql, const char *reason)
 
     if (sql == NULL || PQstatus(sql) != CONNECTION_OK)
         return;
-    res = PQexecParams(
-        sql,
-        "UPDATE _change_tracking.logical_state "
-        "SET status = 'invalid', invalid_reason = $1, "
-        "updated_at = pg_catalog.clock_timestamp() "
-        "WHERE singleton",
-        1, types, values, NULL, NULL, 0);
+    res = PQexecParams(sql,
+                       "UPDATE _change_tracking.consumer_state "
+                       "SET status = 'invalid', invalid_reason = $1, "
+                       "updated_at = pg_catalog.clock_timestamp() "
+                       "WHERE singleton",
+                       1, types, values, NULL, NULL, 0);
     if (res == NULL || PQresultStatus(res) != PGRES_COMMAND_OK)
     {
         copy_pg_result_error(res, sql, errbuf, sizeof(errbuf));
         fprintf(stderr,
-                "pgct_logical_consumer: warning: could not mark logical state "
+                "pgct_consumer: warning: could not mark consumer state "
                 "invalid: %s\n",
                 errbuf);
     }
@@ -1757,7 +1768,7 @@ static void tb_reserve(TextBuf *b, size_t extra)
         b->data = realloc(b->data, b->cap);
         if (b->data == NULL)
         {
-            fprintf(stderr, "pgct_logical_consumer: out of memory\n");
+            fprintf(stderr, "pgct_consumer: out of memory\n");
             exit(1);
         }
     }
@@ -1879,10 +1890,9 @@ static bool flush_pending_events(StreamCtx *ctx)
         {
             int64_t ns0 = g_debug ? now_mono_ns() : 0;
 
-            res = sql_exec_params(ctx->sql, rel->array_insert_sql, per_row,
-                                  param_types,
-                                  (const char *const *)param_values, errbuf,
-                                  sizeof(errbuf));
+            res = sql_exec_params(
+                ctx->sql, rel->array_insert_sql, per_row, param_types,
+                (const char *const *)param_values, errbuf, sizeof(errbuf));
             if (g_debug)
                 g_dbg_insert_ns += now_mono_ns() - ns0;
         }
@@ -2013,8 +2023,9 @@ static bool handle_relation(ReaderCtx *ctx, Reader *r)
     int i;
     bool seen_key[64];
 
-    if (!read_u32(r, &relid) || !read_cstr(r, &schema) || !read_cstr(r, &table) ||
-        !read_u8(r, &replident) || !read_u16(r, &ncols))
+    if (!read_u32(r, &relid) || !read_cstr(r, &schema) ||
+        !read_cstr(r, &table) || !read_u8(r, &replident) ||
+        !read_u16(r, &ncols))
     {
         reader_fail(ctx, true, "malformed Relation message: %s", g_err);
         return false;
@@ -2156,7 +2167,8 @@ static bool handle_insert(ReaderCtx *ctx, Reader *r)
     rel = find_relation(ctx->rels, ctx->nrels, relid);
     if (rel == NULL || !rel->map_valid)
     {
-        set_error("Insert references relation oid %u without a valid map", relid);
+        set_error("Insert references relation oid %u without a valid map",
+                  relid);
         return false;
     }
     vals = xmalloc((size_t)rel->ncols * sizeof(TupleVal));
@@ -2204,7 +2216,8 @@ static bool handle_update(ReaderCtx *ctx, Reader *r)
     rel = find_relation(ctx->rels, ctx->nrels, relid);
     if (rel == NULL || !rel->map_valid)
     {
-        set_error("Update references relation oid %u without a valid map", relid);
+        set_error("Update references relation oid %u without a valid map",
+                  relid);
         return false;
     }
     if (action == 'K' || action == 'O')
@@ -2286,7 +2299,8 @@ static bool handle_delete(ReaderCtx *ctx, Reader *r)
     rel = find_relation(ctx->rels, ctx->nrels, relid);
     if (rel == NULL || !rel->map_valid)
     {
-        set_error("Delete references relation oid %u without a valid map", relid);
+        set_error("Delete references relation oid %u without a valid map",
+                  relid);
         return false;
     }
     oldvals = xmalloc((size_t)rel->ncols * sizeof(TupleVal));
@@ -2409,7 +2423,8 @@ static bool handle_commit(ReaderCtx *ctx, Reader *r)
     }
     if (flags != 0)
     {
-        reader_fail(ctx, true, "Commit message has unsupported flags %u", flags);
+        reader_fail(ctx, true, "Commit message has unsupported flags %u",
+                    flags);
         return false;
     }
     if (!ctx->in_tx)
@@ -2419,8 +2434,7 @@ static bool handle_commit(ReaderCtx *ctx, Reader *r)
     }
     if (commit_lsn != ctx->tx_final_lsn)
     {
-        reader_fail(ctx, true,
-                    "Commit LSN does not match Begin final_lsn");
+        reader_fail(ctx, true, "Commit LSN does not match Begin final_lsn");
         return false;
     }
     if (ctx->skip_tx)
@@ -2604,8 +2618,7 @@ static bool handle_copy_data(ReaderCtx *ctx, const char *copybuf, int len)
             g_dbg_types['k']++;
         if (reply_requested)
         {
-            if (!send_status_update(ctx->repl,
-                                    shared_get_end_lsn(ctx->shared)))
+            if (!send_status_update(ctx->repl, shared_get_end_lsn(ctx->shared)))
             {
                 reader_fail(ctx, false, "%s", g_err);
                 return false;
@@ -2635,14 +2648,12 @@ static bool writer_handle_begin(StreamCtx *ctx, uint64_t final_lsn)
     ctx->tx_events = 0;
     if (!ctx->sql_tx_open)
     {
-        PGresult *res = sql_exec(ctx->sql, "BEGIN", errbuf,
-                                 sizeof(errbuf));
+        PGresult *res = sql_exec(ctx->sql, "BEGIN", errbuf, sizeof(errbuf));
 
         if (res == NULL)
         {
             writer_fail(ctx, PQstatus(ctx->sql) == CONNECTION_OK,
-                        "could not begin destination transaction: %s",
-                        errbuf);
+                        "could not begin destination transaction: %s", errbuf);
             return false;
         }
         PQclear(res);
@@ -2655,8 +2666,8 @@ static bool writer_handle_begin(StreamCtx *ctx, uint64_t final_lsn)
     return true;
 }
 
-static bool writer_handle_event(StreamCtx *ctx, RelationDef *rel,
-                                char **keys, char operation)
+static bool writer_handle_event(StreamCtx *ctx, RelationDef *rel, char **keys,
+                                char operation)
 {
     if (!ctx->in_tx)
     {
@@ -2780,7 +2791,7 @@ static bool flush_batch(StreamCtx *ctx)
     snprintf(evcount, sizeof(evcount), "%" PRId64, ctx->batch_events);
     res = sql_exec_params(
         ctx->sql,
-        "UPDATE _change_tracking.logical_state "
+        "UPDATE _change_tracking.consumer_state "
         "SET last_applied_version = $1::bigint, "
         "last_applied_commit_lsn = $2::pg_lsn, "
         "last_applied_end_lsn = $3::pg_lsn, "
@@ -2796,7 +2807,7 @@ static bool flush_batch(StreamCtx *ctx)
         if (res != NULL)
             PQclear(res);
         writer_fail(ctx, PQstatus(ctx->sql) == CONNECTION_OK,
-                    "could not update logical progress: %s", errbuf);
+                    "could not update consumer progress: %s", errbuf);
         return false;
     }
     PQclear(res);
@@ -2868,8 +2879,7 @@ static bool writer_handle_commit(StreamCtx *ctx, uint64_t commit_lsn,
     }
     if (commit_lsn <= ctx->pending_commit_lsn)
     {
-        writer_fail(ctx,
-                    true,
+        writer_fail(ctx, true,
                     "new commit LSN is not greater than pending commit LSN");
         return false;
     }
@@ -2923,8 +2933,7 @@ static void *writer_main(void *arg)
 
         if (ctx->sql_tx_open && !ctx->in_tx && ctx->batch_tx_count > 0)
         {
-            int64_t elapsed =
-                now_mono_ms() - ctx->batch_last_activity_mono_ms;
+            int64_t elapsed = now_mono_ms() - ctx->batch_last_activity_mono_ms;
             int64_t rem = BATCH_IDLE_MS - elapsed;
 
             timeout_ms = rem > 0 ? (int)rem : 1;
@@ -3020,26 +3029,27 @@ static int run_stream(const Options *opts)
 
     if (!valid_identifier(opts->slot) || !valid_identifier(opts->publication))
     {
-        fprintf(stderr,
-                "pgct_logical_consumer: slot and publication names must match "
-                "[A-Za-z0-9_]+\n");
+        fprintf(stderr, "pgct_consumer: slot and publication names must match "
+                        "[A-Za-z0-9_]+\n");
         return 1;
     }
-    writer.sql = connect_database(opts->conninfo, false, errbuf, sizeof(errbuf));
+    writer.sql =
+        connect_database(opts->conninfo, false, errbuf, sizeof(errbuf));
     if (writer.sql == NULL)
     {
-        fprintf(stderr, "pgct_logical_consumer: could not connect: %s\n", errbuf);
+        fprintf(stderr, "pgct_consumer: could not connect: %s\n", errbuf);
         return 1;
     }
     res = sql_exec(writer.sql,
-                   "SET application_name = 'pgct_logical_consumer'; "
+                   "SET application_name = 'pgct_consumer'; "
                    "SET client_min_messages = warning; "
                    "SET synchronous_commit = on",
                    errbuf, sizeof(errbuf));
     if (res == NULL)
     {
-        fprintf(stderr, "pgct_logical_consumer: could not initialize SQL "
-                        "connection: %s\n",
+        fprintf(stderr,
+                "pgct_consumer: could not initialize SQL "
+                "connection: %s\n",
                 errbuf);
         PQfinish(writer.sql);
         return 1;
@@ -3047,18 +3057,18 @@ static int run_stream(const Options *opts)
     PQclear(res);
     res = NULL;
 
-    writer.rels = load_relations(writer.sql, &writer.nrels, errbuf,
-                                 sizeof(errbuf));
+    writer.rels =
+        load_relations(writer.sql, &writer.nrels, errbuf, sizeof(errbuf));
     if (writer.rels == NULL)
     {
-        fprintf(stderr, "pgct_logical_consumer: %s\n", errbuf);
+        fprintf(stderr, "pgct_consumer: %s\n", errbuf);
         PQfinish(writer.sql);
         return 1;
     }
     if (!load_durable_state(writer.sql, &writer.durable, errbuf,
                             sizeof(errbuf)))
     {
-        fprintf(stderr, "pgct_logical_consumer: %s\n", errbuf);
+        fprintf(stderr, "pgct_consumer: %s\n", errbuf);
         free_relations(writer.rels, writer.nrels);
         PQfinish(writer.sql);
         return 1;
@@ -3066,7 +3076,7 @@ static int run_stream(const Options *opts)
     if (strcmp(writer.durable.status, "ready") != 0)
     {
         fprintf(stderr,
-                "pgct_logical_consumer: logical state is invalid: %s; full "
+                "pgct_consumer: consumer state is invalid: %s; full "
                 "reload required\n",
                 writer.durable.invalid_reason != NULL
                     ? writer.durable.invalid_reason
@@ -3077,20 +3087,20 @@ static int run_stream(const Options *opts)
         strcmp(writer.durable.slot_name, opts->slot) != 0 ||
         strcmp(writer.durable.publication_name, opts->publication) != 0)
     {
-        fprintf(stderr,
-                "pgct_logical_consumer: persisted slot/publication/plugin "
-                "identity does not match arguments\n");
+        fprintf(stderr, "pgct_consumer: persisted slot/publication/plugin "
+                        "identity does not match arguments\n");
         goto cleanup;
     }
 
-    res = sql_exec(writer.sql,
-                   "SELECT (SELECT system_identifier::text FROM pg_control_system()), "
-                   "(SELECT oid::text FROM pg_database "
-                   "WHERE datname = current_database()), current_database()",
-                   errbuf, sizeof(errbuf));
+    res = sql_exec(
+        writer.sql,
+        "SELECT (SELECT system_identifier::text FROM pg_control_system()), "
+        "(SELECT oid::text FROM pg_database "
+        "WHERE datname = current_database()), current_database()",
+        errbuf, sizeof(errbuf));
     if (res == NULL)
     {
-        fprintf(stderr, "pgct_logical_consumer: %s\n", errbuf);
+        fprintf(stderr, "pgct_consumer: %s\n", errbuf);
         goto cleanup;
     }
     system_id_text = result_get_copy(res, 0, 0);
@@ -3103,9 +3113,8 @@ static int run_stream(const Options *opts)
         database_oid != writer.durable.database_oid ||
         strcmp(database_name, writer.durable.database_name) != 0)
     {
-        fprintf(stderr,
-                "pgct_logical_consumer: cluster or database identity does not "
-                "match persisted logical state\n");
+        fprintf(stderr, "pgct_consumer: cluster or database identity does not "
+                        "match persisted consumer state\n");
         goto cleanup;
     }
     if (writer.durable.consistent_point > writer.durable.last_applied_end_lsn ||
@@ -3113,9 +3122,8 @@ static int run_stream(const Options *opts)
             writer.durable.last_applied_end_lsn ||
         writer.durable.last_applied_version < writer.durable.initial_version)
     {
-        fprintf(stderr,
-                "pgct_logical_consumer: persisted checkpoint LSN/version state "
-                "is inconsistent\n");
+        fprintf(stderr, "pgct_consumer: persisted checkpoint LSN/version state "
+                        "is inconsistent\n");
         goto cleanup;
     }
 
@@ -3123,22 +3131,21 @@ static int run_stream(const Options *opts)
                                           writer.rels, writer.nrels, errbuf,
                                           sizeof(errbuf)))
     {
-        fprintf(stderr, "pgct_logical_consumer: %s\n", errbuf);
+        fprintf(stderr, "pgct_consumer: %s\n", errbuf);
         goto cleanup;
     }
 
     res = sql_exec(writer.sql,
                    "SELECT s.last_version::text, "
                    "change_tracking.current_version()::text, "
-                   "(SELECT max(base_version) FROM _change_tracking.relations r "
-                   "JOIN _change_tracking.logical_relations lr "
-                   "ON lr.tracking_id = r.tracking_id)::text, "
+                   "(SELECT max(base_version) "
+                   "FROM _change_tracking.relations)::text, "
                    "(SELECT cleaned_through FROM _change_tracking.state)::text "
                    "FROM _change_tracking.state s",
                    errbuf, sizeof(errbuf));
     if (res == NULL)
     {
-        fprintf(stderr, "pgct_logical_consumer: %s\n", errbuf);
+        fprintf(stderr, "pgct_consumer: %s\n", errbuf);
         goto cleanup;
     }
     {
@@ -3158,7 +3165,7 @@ static int run_stream(const Options *opts)
             writer.durable.last_applied_version < cleaned)
         {
             fprintf(stderr,
-                    "pgct_logical_consumer: tracked version state %" PRId64
+                    "pgct_consumer: tracked version state %" PRId64
                     " is incompatible with persisted checkpoint %" PRId64
                     "; full reload required\n",
                     last_version, writer.durable.last_applied_version);
@@ -3169,32 +3176,31 @@ static int run_stream(const Options *opts)
     slot = get_slot_info(writer.sql, opts->slot, errbuf, sizeof(errbuf));
     if (slot == NULL)
     {
-        fprintf(stderr, "pgct_logical_consumer: %s\n", errbuf);
+        fprintf(stderr, "pgct_consumer: %s\n", errbuf);
         goto cleanup;
     }
     if (!slot->exists)
     {
         fprintf(stderr,
-                "pgct_logical_consumer: replication slot \"%s\" does not exist; "
+                "pgct_consumer: replication slot \"%s\" does not exist; "
                 "saved checkpoint cannot be continued, perform a fresh load\n",
                 opts->slot);
         goto cleanup;
     }
     if (slot->slot_type == NULL || strcmp(slot->slot_type, "logical") != 0 ||
         slot->plugin == NULL || strcmp(slot->plugin, "pgoutput") != 0 ||
-        slot->database == NULL ||
-        strcmp(slot->database, database_name) != 0)
+        slot->database == NULL || strcmp(slot->database, database_name) != 0)
     {
         fprintf(stderr,
-                "pgct_logical_consumer: replication slot \"%s\" identity "
-                "does not match persisted logical state\n",
+                "pgct_consumer: replication slot \"%s\" identity "
+                "does not match persisted consumer state\n",
                 opts->slot);
         goto cleanup;
     }
     if (slot->active)
     {
         fprintf(stderr,
-                "pgct_logical_consumer: replication slot \"%s\" is already "
+                "pgct_consumer: replication slot \"%s\" is already "
                 "active\n",
                 opts->slot);
         goto cleanup;
@@ -3202,13 +3208,13 @@ static int run_stream(const Options *opts)
     if (slot->invalidation_reason != NULL ||
         (slot->wal_status != NULL && strcmp(slot->wal_status, "lost") == 0))
     {
-        fprintf(stderr,
-                "pgct_logical_consumer: replication slot \"%s\" is invalid "
-                "(wal_status=%s, invalidation_reason=%s); full reload required\n",
-                opts->slot,
-                slot->wal_status != NULL ? slot->wal_status : "NULL",
-                slot->invalidation_reason != NULL ? slot->invalidation_reason
-                                                  : "NULL");
+        fprintf(
+            stderr,
+            "pgct_consumer: replication slot \"%s\" is invalid "
+            "(wal_status=%s, invalidation_reason=%s); full reload required\n",
+            opts->slot, slot->wal_status != NULL ? slot->wal_status : "NULL",
+            slot->invalidation_reason != NULL ? slot->invalidation_reason
+                                              : "NULL");
         goto cleanup;
     }
     if (slot->confirmed_flush_lsn != NULL)
@@ -3219,7 +3225,7 @@ static int run_stream(const Options *opts)
             confirmed > writer.durable.last_applied_end_lsn)
         {
             fprintf(stderr,
-                    "pgct_logical_consumer: slot confirmed_flush_lsn %s is "
+                    "pgct_consumer: slot confirmed_flush_lsn %s is "
                     "ahead of durable checkpoint; refusing to skip content\n",
                     slot->confirmed_flush_lsn);
             goto cleanup;
@@ -3233,7 +3239,7 @@ static int run_stream(const Options *opts)
             restart > writer.durable.last_applied_end_lsn)
         {
             fprintf(stderr,
-                    "pgct_logical_consumer: slot restart_lsn %s is ahead of "
+                    "pgct_consumer: slot restart_lsn %s is ahead of "
                     "durable checkpoint; refusing to continue\n",
                     slot->restart_lsn);
             goto cleanup;
@@ -3245,8 +3251,9 @@ static int run_stream(const Options *opts)
     repl = connect_database(opts->conninfo, true, errbuf, sizeof(errbuf));
     if (repl == NULL)
     {
-        fprintf(stderr, "pgct_logical_consumer: could not connect replication "
-                        "connection: %s\n",
+        fprintf(stderr,
+                "pgct_consumer: could not connect replication "
+                "connection: %s\n",
                 errbuf);
         goto cleanup;
     }
@@ -3258,8 +3265,9 @@ static int run_stream(const Options *opts)
     if (res == NULL || PQresultStatus(res) != PGRES_COPY_BOTH)
     {
         copy_pg_result_error(res, repl, errbuf, sizeof(errbuf));
-        fprintf(stderr, "pgct_logical_consumer: could not start replication: "
-                        "%s\n",
+        fprintf(stderr,
+                "pgct_consumer: could not start replication: "
+                "%s\n",
                 errbuf);
         if (res != NULL)
             PQclear(res);
@@ -3288,7 +3296,7 @@ static int run_stream(const Options *opts)
 
     if (!send_status_update(repl, writer.durable.last_applied_end_lsn))
     {
-        fprintf(stderr, "pgct_logical_consumer: %s\n", g_err);
+        fprintf(stderr, "pgct_consumer: %s\n", g_err);
         goto cleanup;
     }
     {
@@ -3296,7 +3304,7 @@ static int run_stream(const Options *opts)
 
         format_lsn(writer.durable.last_applied_end_lsn, lsnbuf, sizeof(lsnbuf));
         fprintf(stderr,
-                "pgct_logical_consumer: streaming slot=%s publication=%s "
+                "pgct_consumer: streaming slot=%s publication=%s "
                 "checkpoint=%" PRId64 " end_lsn=%s\n",
                 opts->slot, opts->publication,
                 writer.durable.last_applied_version, lsnbuf);
@@ -3304,7 +3312,7 @@ static int run_stream(const Options *opts)
 
     if (pthread_create(&writer_tid, NULL, writer_main, &writer) != 0)
     {
-        fprintf(stderr, "pgct_logical_consumer: could not start writer "
+        fprintf(stderr, "pgct_consumer: could not start writer "
                         "thread\n");
         shared_set_error(&shared, false, "could not start writer thread");
         goto cleanup;
@@ -3394,8 +3402,7 @@ static int run_stream(const Options *opts)
             if (shared_is_stopping(&shared))
                 break;
         }
-        if (pr == 0 ||
-            now_mono_ms() - reader.last_feedback_mono_ms >= 1000)
+        if (pr == 0 || now_mono_ms() - reader.last_feedback_mono_ms >= 1000)
         {
             if (!send_status_update(repl, shared_get_end_lsn(&shared)))
             {
@@ -3429,7 +3436,7 @@ static int run_stream(const Options *opts)
         writer_started = false;
     }
     if (shared.error)
-        fprintf(stderr, "pgct_logical_consumer: %s\n", shared.error_msg);
+        fprintf(stderr, "pgct_consumer: %s\n", shared.error_msg);
     if (g_debug)
         fprintf(stderr,
                 "debug: summary msgs=%" PRId64 " msg_ms=%.3f flush_ms=%.3f "
@@ -3533,30 +3540,29 @@ static int run_bootstrap(const Options *opts)
 
     if (!valid_identifier(opts->slot) || !valid_identifier(opts->publication))
     {
-        fprintf(stderr,
-                "pgct_logical_consumer: slot and publication names must match "
-                "[A-Za-z0-9_]+\n");
+        fprintf(stderr, "pgct_consumer: slot and publication names must match "
+                        "[A-Za-z0-9_]+\n");
         return 1;
     }
     load_sql = read_load_file(opts->load_sql_path, errbuf, sizeof(errbuf));
     if (load_sql == NULL)
     {
-        fprintf(stderr, "pgct_logical_consumer: %s\n", errbuf);
+        fprintf(stderr, "pgct_consumer: %s\n", errbuf);
         return 1;
     }
     sql = connect_database(opts->conninfo, false, errbuf, sizeof(errbuf));
     if (sql == NULL)
     {
-        fprintf(stderr, "pgct_logical_consumer: could not connect: %s\n", errbuf);
+        fprintf(stderr, "pgct_consumer: could not connect: %s\n", errbuf);
         free(load_sql);
         return 1;
     }
-    res = PQexec(sql, "SET application_name = 'pgct_logical_consumer'; "
+    res = PQexec(sql, "SET application_name = 'pgct_consumer'; "
                       "SET client_min_messages = warning");
     if (res == NULL || PQresultStatus(res) != PGRES_COMMAND_OK)
     {
         copy_pg_result_error(res, sql, errbuf, sizeof(errbuf));
-        fprintf(stderr, "pgct_logical_consumer: %s\n", errbuf);
+        fprintf(stderr, "pgct_consumer: %s\n", errbuf);
         if (res != NULL)
             PQclear(res);
         PQfinish(sql);
@@ -3566,17 +3572,29 @@ static int run_bootstrap(const Options *opts)
     PQclear(res);
     res = NULL;
 
-    res = sql_exec(sql, "SELECT count(*)::text FROM _change_tracking.logical_state",
+    res = sql_exec(
+        sql, "SELECT pg_catalog.pg_advisory_lock(" BOOTSTRAP_LOCK_KEY_SQL ")",
+        errbuf, sizeof(errbuf));
+    if (res == NULL)
+    {
+        fprintf(stderr, "pgct_consumer: %s\n", errbuf);
+        goto fail;
+    }
+    PQclear(res);
+    res = NULL;
+
+    res = sql_exec(sql,
+                   "SELECT count(*)::text FROM _change_tracking.consumer_state",
                    errbuf, sizeof(errbuf));
     if (res == NULL)
     {
-        fprintf(stderr, "pgct_logical_consumer: %s\n", errbuf);
+        fprintf(stderr, "pgct_consumer: %s\n", errbuf);
         goto fail;
     }
     if (strcmp(PQgetvalue(res, 0, 0), "0") != 0)
     {
         fprintf(stderr,
-                "pgct_logical_consumer: logical state already exists; refusing "
+                "pgct_consumer: consumer state already exists; refusing "
                 "to rebuild checkpoint\n");
         PQclear(res);
         res = NULL;
@@ -3588,13 +3606,13 @@ static int run_bootstrap(const Options *opts)
     slot = get_slot_info(sql, opts->slot, errbuf, sizeof(errbuf));
     if (slot == NULL)
     {
-        fprintf(stderr, "pgct_logical_consumer: %s\n", errbuf);
+        fprintf(stderr, "pgct_consumer: %s\n", errbuf);
         goto fail;
     }
     if (slot->exists)
     {
         fprintf(stderr,
-                "pgct_logical_consumer: replication slot \"%s\" already "
+                "pgct_consumer: replication slot \"%s\" already "
                 "exists; refusing to adopt or delete it\n",
                 opts->slot);
         goto fail;
@@ -3605,24 +3623,25 @@ static int run_bootstrap(const Options *opts)
     rels = load_relations(sql, &nrels, errbuf, sizeof(errbuf));
     if (rels == NULL)
     {
-        fprintf(stderr, "pgct_logical_consumer: %s\n", errbuf);
+        fprintf(stderr, "pgct_consumer: %s\n", errbuf);
         goto fail;
     }
     if (!validate_publication_and_catalog(sql, opts->publication, rels, nrels,
                                           errbuf, sizeof(errbuf)))
     {
-        fprintf(stderr, "pgct_logical_consumer: %s\n", errbuf);
+        fprintf(stderr, "pgct_consumer: %s\n", errbuf);
         goto fail;
     }
 
-    res = sql_exec(sql,
-                   "SELECT (SELECT system_identifier::text FROM pg_control_system()), "
-                   "(SELECT oid::text FROM pg_database "
-                   "WHERE datname = current_database()), current_database()",
-                   errbuf, sizeof(errbuf));
+    res = sql_exec(
+        sql,
+        "SELECT (SELECT system_identifier::text FROM pg_control_system()), "
+        "(SELECT oid::text FROM pg_database "
+        "WHERE datname = current_database()), current_database()",
+        errbuf, sizeof(errbuf));
     if (res == NULL)
     {
-        fprintf(stderr, "pgct_logical_consumer: %s\n", errbuf);
+        fprintf(stderr, "pgct_consumer: %s\n", errbuf);
         goto fail;
     }
     system_id_text = result_get_copy(res, 0, 0);
@@ -3634,8 +3653,9 @@ static int run_bootstrap(const Options *opts)
     repl = connect_database(opts->conninfo, true, errbuf, sizeof(errbuf));
     if (repl == NULL)
     {
-        fprintf(stderr, "pgct_logical_consumer: could not connect replication "
-                        "connection: %s\n",
+        fprintf(stderr,
+                "pgct_consumer: could not connect replication "
+                "connection: %s\n",
                 errbuf);
         goto fail;
     }
@@ -3652,7 +3672,7 @@ static int run_bootstrap(const Options *opts)
         {
             copy_pg_result_error(res, repl, errbuf, sizeof(errbuf));
             fprintf(stderr,
-                    "pgct_logical_consumer: could not create replication slot: "
+                    "pgct_consumer: could not create replication slot: "
                     "%s\n",
                     errbuf);
             if (res != NULL)
@@ -3664,9 +3684,8 @@ static int run_bootstrap(const Options *opts)
         if (strcmp(PQgetvalue(res, 0, 0), opts->slot) != 0 ||
             strcmp(PQgetvalue(res, 0, 3), "pgoutput") != 0)
         {
-            fprintf(stderr,
-                    "pgct_logical_consumer: unexpected CREATE_REPLICATION_SLOT "
-                    "result\n");
+            fprintf(stderr, "pgct_consumer: unexpected CREATE_REPLICATION_SLOT "
+                            "result\n");
             PQclear(res);
             res = NULL;
             goto fail;
@@ -3677,15 +3696,14 @@ static int run_bootstrap(const Options *opts)
         res = NULL;
         if (consistent_point_text == NULL || snapshot_name == NULL)
         {
-            fprintf(stderr,
-                    "pgct_logical_consumer: CREATE_REPLICATION_SLOT did not "
-                    "return consistent_point/snapshot_name\n");
+            fprintf(stderr, "pgct_consumer: CREATE_REPLICATION_SLOT did not "
+                            "return consistent_point/snapshot_name\n");
             goto fail;
         }
         consistent_point = parse_lsn(consistent_point_text);
         if (consistent_point == UINT64_MAX)
         {
-            fprintf(stderr, "pgct_logical_consumer: %s\n", errbuf);
+            fprintf(stderr, "pgct_consumer: %s\n", errbuf);
             goto fail;
         }
     }
@@ -3695,20 +3713,21 @@ static int run_bootstrap(const Options *opts)
                    sizeof(errbuf));
     if (res == NULL)
     {
-        fprintf(stderr, "pgct_logical_consumer: %s\n", errbuf);
+        fprintf(stderr, "pgct_consumer: %s\n", errbuf);
         goto fail;
     }
     PQclear(res);
     res = NULL;
     in_tx = true;
     {
-        char *literal = PQescapeLiteral(sql, snapshot_name, strlen(snapshot_name));
+        char *literal =
+            PQescapeLiteral(sql, snapshot_name, strlen(snapshot_name));
         char set_sql[512];
 
         if (literal == NULL)
         {
             snprintf(errbuf, sizeof(errbuf), "%s", PQerrorMessage(sql));
-            fprintf(stderr, "pgct_logical_consumer: %s\n", errbuf);
+            fprintf(stderr, "pgct_consumer: %s\n", errbuf);
             goto fail;
         }
         snprintf(set_sql, sizeof(set_sql), "SET TRANSACTION SNAPSHOT %s",
@@ -3717,7 +3736,7 @@ static int run_bootstrap(const Options *opts)
         res = sql_exec(sql, set_sql, errbuf, sizeof(errbuf));
         if (res == NULL)
         {
-            fprintf(stderr, "pgct_logical_consumer: %s\n", errbuf);
+            fprintf(stderr, "pgct_consumer: %s\n", errbuf);
             goto fail;
         }
         PQclear(res);
@@ -3725,13 +3744,11 @@ static int run_bootstrap(const Options *opts)
     }
 
     res = PQexec(sql, load_sql);
-    if (res == NULL ||
-        (PQresultStatus(res) != PGRES_COMMAND_OK &&
-         PQresultStatus(res) != PGRES_TUPLES_OK))
+    if (res == NULL || (PQresultStatus(res) != PGRES_COMMAND_OK &&
+                        PQresultStatus(res) != PGRES_TUPLES_OK))
     {
         copy_pg_result_error(res, sql, errbuf, sizeof(errbuf));
-        fprintf(stderr, "pgct_logical_consumer: initial load failed: %s\n",
-                errbuf);
+        fprintf(stderr, "pgct_consumer: initial load failed: %s\n", errbuf);
         if (res != NULL)
             PQclear(res);
         res = NULL;
@@ -3747,7 +3764,7 @@ static int run_bootstrap(const Options *opts)
                    errbuf, sizeof(errbuf));
     if (res == NULL)
     {
-        fprintf(stderr, "pgct_logical_consumer: %s\n", errbuf);
+        fprintf(stderr, "pgct_consumer: %s\n", errbuf);
         goto fail;
     }
     initial_version = parse_i64_text(PQgetvalue(res, 0, 0), "initial version");
@@ -3755,9 +3772,8 @@ static int run_bootstrap(const Options *opts)
         initial_version !=
             parse_i64_text(PQgetvalue(res, 0, 1), "current version"))
     {
-        fprintf(stderr,
-                "pgct_logical_consumer: initial version is inconsistent with "
-                "current_version()\n");
+        fprintf(stderr, "pgct_consumer: initial version is inconsistent with "
+                        "current_version()\n");
         PQclear(res);
         res = NULL;
         goto fail;
@@ -3765,11 +3781,11 @@ static int run_bootstrap(const Options *opts)
     PQclear(res);
     res = NULL;
 
-    res = sql_exec(sql, "SELECT gen_random_uuid()::text", errbuf,
-                   sizeof(errbuf));
+    res =
+        sql_exec(sql, "SELECT gen_random_uuid()::text", errbuf, sizeof(errbuf));
     if (res == NULL)
     {
-        fprintf(stderr, "pgct_logical_consumer: %s\n", errbuf);
+        fprintf(stderr, "pgct_consumer: %s\n", errbuf);
         goto fail;
     }
     generation = result_get_copy(res, 0, 0);
@@ -3794,7 +3810,7 @@ static int run_bootstrap(const Options *opts)
         values[8] = versionbuf;
         res = sql_exec_params(
             sql,
-            "INSERT INTO _change_tracking.logical_state "
+            "INSERT INTO _change_tracking.consumer_state "
             "(generation, system_identifier, database_oid, database_name, "
             "slot_name, publication_name, plugin, consistent_point, "
             "initial_version, last_applied_version, last_applied_commit_lsn, "
@@ -3807,7 +3823,7 @@ static int run_bootstrap(const Options *opts)
         if (res == NULL)
         {
             fprintf(stderr,
-                    "pgct_logical_consumer: could not persist logical state: "
+                    "pgct_consumer: could not persist consumer state: "
                     "%s\n",
                     errbuf);
             goto fail;
@@ -3819,7 +3835,7 @@ static int run_bootstrap(const Options *opts)
     res = sql_exec(sql, "COMMIT", errbuf, sizeof(errbuf));
     if (res == NULL)
     {
-        fprintf(stderr, "pgct_logical_consumer: %s\n", errbuf);
+        fprintf(stderr, "pgct_consumer: %s\n", errbuf);
         goto fail;
     }
     PQclear(res);
@@ -3828,7 +3844,7 @@ static int run_bootstrap(const Options *opts)
     slot_created = false;
     exit_code = 0;
     fprintf(stderr,
-            "pgct_logical_consumer: bootstrap complete slot=%s "
+            "pgct_consumer: bootstrap complete slot=%s "
             "consistent_point=%s initial_version=%" PRId64 "\n",
             opts->slot, consistent_point_text, initial_version);
 
@@ -3851,13 +3867,13 @@ fail:
     {
         Oid types[1] = {OID_TEXT};
         const char *values[1] = {opts->slot};
-        PGresult *drop_res = PQexecParams(
-            sql, "SELECT pg_drop_replication_slot($1)", 1, types, values, NULL,
-            NULL, 0);
+        PGresult *drop_res =
+            PQexecParams(sql, "SELECT pg_drop_replication_slot($1)", 1, types,
+                         values, NULL, NULL, 0);
 
         if (drop_res == NULL || PQresultStatus(drop_res) != PGRES_TUPLES_OK)
             fprintf(stderr,
-                    "pgct_logical_consumer: warning: could not drop own "
+                    "pgct_consumer: warning: could not drop own "
                     "incomplete slot \"%s\"\n",
                     opts->slot);
         if (drop_res != NULL)
@@ -3878,12 +3894,11 @@ fail:
 
 static void usage(FILE *stream)
 {
-    fprintf(stream,
-            "usage:\n"
-            "  pgct_logical_consumer bootstrap --conninfo STR --slot NAME "
-            "--publication NAME --load-sql FILE\n"
-            "  pgct_logical_consumer stream --conninfo STR --slot NAME "
-            "--publication NAME\n");
+    fprintf(stream, "usage:\n"
+                    "  pgct_consumer bootstrap --conninfo STR --slot NAME "
+                    "--publication NAME --load-sql FILE\n"
+                    "  pgct_consumer stream --conninfo STR --slot NAME "
+                    "--publication NAME\n");
 }
 
 int main(int argc, char **argv)
@@ -3915,7 +3930,8 @@ int main(int argc, char **argv)
             return 2;
         }
     }
-    if (opts.conninfo == NULL || opts.slot == NULL || opts.publication == NULL ||
+    if (opts.conninfo == NULL || opts.slot == NULL ||
+        opts.publication == NULL ||
         (strcmp(opts.mode, "bootstrap") != 0 &&
          strcmp(opts.mode, "stream") != 0))
     {

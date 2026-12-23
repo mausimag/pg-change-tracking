@@ -26,29 +26,17 @@ LANGUAGE plpgsql AS $$
 DECLARE
     prefix text := 'round-' || round_no || '-' || repeat('k', 80);
     min_version bigint;
+    base_version bigint;
 BEGIN
-    BEGIN
-        INSERT INTO public.memory_t
-        VALUES (prefix || '-rollback', 0, repeat('r', 1000));
-        RAISE EXCEPTION 'rollback-marker';
-    EXCEPTION WHEN raise_exception THEN
-        NULL;
-    END;
-
-    INSERT INTO public.memory_t
-    SELECT prefix || '-' || g, g, repeat('v', 1000)
-    FROM generate_series(1, 100) AS g;
-
-    UPDATE public.memory_t
-    SET payload = payload || repeat('u', 100)
-    WHERE code LIKE prefix || '%' AND seq <= 50;
-
-    DELETE FROM public.memory_t
-    WHERE code LIKE prefix || '%' AND seq > 80;
-
     BEGIN
         PERFORM change_tracking.enable('public.memory_no_pk');
     EXCEPTION WHEN feature_not_supported THEN
+        NULL;
+    END;
+
+    BEGIN
+        PERFORM change_tracking.enable('public.memory_t');
+    EXCEPTION WHEN duplicate_object THEN
         NULL;
     END;
 
@@ -58,12 +46,21 @@ BEGIN
         NULL;
     END;
 
-    BEGIN
-        INSERT INTO public.memory_t
-        VALUES (prefix || '-1', 1, 'duplicate');
-    EXCEPTION WHEN unique_violation THEN
-        NULL;
-    END;
+    SELECT last_version INTO base_version
+    FROM _change_tracking.state
+    FOR UPDATE;
+    UPDATE _change_tracking.state
+    SET last_version = last_version + 100
+    WHERE singleton;
+
+    INSERT INTO _change_tracking.versions (version)
+    SELECT base_version + g FROM generate_series(1, 100) AS g;
+
+    INSERT INTO _change_tracking.track_1
+        (code, seq, change_version, change_operation, _pgct_order)
+    SELECT prefix || '-' || g, g, base_version + g,
+           CASE WHEN g = 1 THEN 'I' ELSE 'U' END, g
+    FROM generate_series(1, 100) AS g;
 
     SELECT change_tracking.min_valid_version('public.memory_t')
     INTO min_version;

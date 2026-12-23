@@ -27,9 +27,8 @@
 .cache
 
 # Local benchmarks
+/.local/
 /benchmark-results/
-/docs/benchmark.md
-/docs/benchmark/
 
 *.log
 *.o
@@ -66,4 +65,4 @@ lib*dll.def
 lib*.pc
 
 .serena
-/experimental/logical/pgct_logical_consumer
+/pgct_consumer

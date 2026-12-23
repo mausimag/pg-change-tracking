@@ -7,6 +7,17 @@ ORDER BY relation::text;
 ----------+-------------+-----------------
 (0 rows)
 
+SELECT to_regprocedure('change_tracking.enable(regclass)') IS NOT NULL
+       AS enable_present,
+       to_regclass('_change_tracking.relation_columns') IS NOT NULL
+       AS relation_columns,
+       to_regclass('_change_tracking.consumer_state') IS NOT NULL
+       AS consumer_state;
+ enable_present | relation_columns | consumer_state 
+----------------+------------------+----------------
+ t              | t                | t
+(1 row)
+
 CREATE FUNCTION public.pgct_expect_error(query text) RETURNS text
 LANGUAGE plpgsql AS $$
 BEGIN
@@ -173,6 +184,14 @@ SELECT change_tracking.enable('"odd schema"."Odd ""Products"""');
  enable 
 --------
  
+(1 row)
+
+SELECT count(*) AS source_triggers
+FROM pg_trigger
+WHERE tgrelid = 'public.uuid_table'::regclass AND NOT tgisinternal;
+ source_triggers 
+-----------------
+               0
 (1 row)
 
 SELECT public.pgct_expect_error(
@@ -464,6 +483,12 @@ SELECT count(*) AS key_columns FROM _change_tracking.key_columns;
  key_columns 
 -------------
            0
+(1 row)
+
+SELECT count(*) AS relation_columns FROM _change_tracking.relation_columns;
+ relation_columns 
+------------------
+                0
 (1 row)
 
 SELECT count(*) AS aux_tables

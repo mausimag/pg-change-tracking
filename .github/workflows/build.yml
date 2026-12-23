@@ -1,0 +1,84 @@
+name: Build and test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    container: postgres:18-bookworm
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential git ca-certificates \
+            postgresql-server-dev-18 libpq-dev clang-format
+
+      - uses: actions/checkout@v4
+
+      - name: Build extension and consumer
+        run: |
+          make
+          make install
+          make check-format
+
+      - name: Prepare disposable PostgreSQL 18 cluster
+        run: |
+          BINDIR=$(pg_config --bindir)
+          mkdir -p /tmp/pgct-cluster/socket
+          chown -R postgres:postgres /tmp/pgct-cluster
+          runuser -u postgres -- "$BINDIR/initdb" -D /tmp/pgct-cluster/data \
+            -A trust --no-locale -E UTF8
+          cat >> /tmp/pgct-cluster/data/postgresql.conf <<'EOF'
+          listen_addresses = ''
+          unix_socket_directories = '/tmp/pgct-cluster/socket'
+          port = 55432
+          wal_level = logical
+          max_replication_slots = 8
+          max_wal_senders = 8
+          logging_collector = off
+          EOF
+          chown postgres:postgres /tmp/pgct-cluster/data/postgresql.conf
+          runuser -u postgres -- "$BINDIR/pg_ctl" -D /tmp/pgct-cluster/data \
+            -l /tmp/pgct-cluster/server.log -w start
+
+      - name: Run extension regression and isolation tests
+        env:
+          PGHOST: /tmp/pgct-cluster/socket
+          PGPORT: "55432"
+          PGUSER: postgres
+        run: make installcheck
+
+      - name: Run consumer integration tests
+        run: |
+          mkdir -p /tmp/pgct-results
+          chown postgres:postgres /tmp/pgct-results
+          for test in functional initial_load failures idle_memory; do
+            runuser -u postgres -- env \
+              HOME=/var/lib/postgresql \
+              PGHOST=/tmp/pgct-cluster/socket \
+              PGPORT=55432 \
+              PGUSER=postgres \
+              PGDATA=/tmp/pgct-cluster/data \
+              PGCT_RESULTS_DIR=/tmp/pgct-results/$test \
+              bash -c "cd '$PWD' && ./tests/$test.sh"
+          done
+
+      - name: Show test failures
+        if: failure()
+        run: |
+          cat log/regress/regression.diffs log/iso/regression.diffs /tmp/pgct-cluster/server.log 2>/dev/null || true
+          find /tmp/pgct-results -name '*.log' -exec cat {} + 2>/dev/null || true
+
+      - name: Stop cluster
+        if: always()
+        run: |
+          BINDIR=$(pg_config --bindir)
+          runuser -u postgres -- "$BINDIR/pg_ctl" -D /tmp/pgct-cluster/data \
+            -m fast -w stop || true

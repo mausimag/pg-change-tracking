@@ -4,9 +4,9 @@ set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 : "${PGDATA:?PGDATA must point at the disposable test cluster for the restart test}"
-DB="${PGCT_FUNC_DB:-pgct_exp2_functional}"
-SLOT="${PGCT_FUNC_SLOT:-pgct_exp2_func_slot}"
-PUB="${PGCT_FUNC_PUB:-pgct_exp2_func_pub}"
+DB="${PGCT_FUNC_DB:-pgct_test_functional}"
+SLOT="${PGCT_FUNC_SLOT:-pgct_test_func_slot}"
+PUB="${PGCT_FUNC_PUB:-pgct_test_func_pub}"
 RESULTS_DIR="${PGCT_RESULTS_DIR:-/results/functional-$(date -u +%Y%m%dT%H%M%SZ)-$$}"
 mkdir -p "$RESULTS_DIR"
 CONSUMER_LOG="$RESULTS_DIR/consumer.log"
@@ -95,14 +95,14 @@ INSERT INTO public.typed VALUES
 INSERT INTO public.uuid_items VALUES
     ('11111111-1111-1111-1111-111111111111', 'base');
 INSERT INTO public.barrier VALUES (1, 0);
-SELECT change_tracking.enable_logical('public.items');
-SELECT change_tracking.enable_logical('public.comp');
-SELECT change_tracking.enable_logical('public.typed');
-SELECT change_tracking.enable_logical('public.uuid_items');
-SELECT change_tracking.enable_logical('public.barrier');
-SELECT change_tracking.enable_logical(
+SELECT change_tracking.enable('public.items');
+SELECT change_tracking.enable('public.comp');
+SELECT change_tracking.enable('public.typed');
+SELECT change_tracking.enable('public.uuid_items');
+SELECT change_tracking.enable('public.barrier');
+SELECT change_tracking.enable(
     '"odd schema"."Odd ""Items"""');
-CREATE PUBLICATION pgct_exp2_func_pub
+CREATE PUBLICATION pgct_test_func_pub
     FOR TABLE public.items, public.comp, public.typed, public.uuid_items,
               public.barrier, "odd schema"."Odd ""Items""";
 SQL
@@ -122,8 +122,8 @@ SLOT_OWNED=1
 assert_eq "bootstrap slot exists" "t" \
     "$(pq -c "SELECT EXISTS (SELECT 1 FROM pg_replication_slots WHERE slot_name='$SLOT' AND slot_type='logical' AND plugin='pgoutput')")"
 assert_eq "bootstrap state ready" "ready" \
-    "$(pq -c "SELECT status FROM _change_tracking.logical_state")"
-CP0=$(pq -c "SELECT last_applied_version FROM _change_tracking.logical_state")
+    "$(pq -c "SELECT status FROM _change_tracking.consumer_state")"
+CP0=$(pq -c "SELECT last_applied_version FROM _change_tracking.consumer_state")
 ITEMS_FN=$(pq -c "SELECT change_function FROM change_tracking.tracked_relations WHERE relation='public.items'::regclass")
 COMP_FN=$(pq -c "SELECT change_function FROM change_tracking.tracked_relations WHERE relation='public.comp'::regclass")
 TYPED_FN=$(pq -c "SELECT change_function FROM change_tracking.tracked_relations WHERE relation='public.typed'::regclass")
@@ -290,9 +290,9 @@ assert_eq "special composite key change pair" "D|1,I|2" \
 
 echo "=== case 6: consumer crash before destination commit ==="
 stop_consumer
-V0=$(pq -c "SELECT last_applied_version FROM _change_tracking.logical_state")
-T0=$(pq -c "SELECT applied_transactions FROM _change_tracking.logical_state")
-E0=$(pq -c "SELECT applied_events FROM _change_tracking.logical_state")
+V0=$(pq -c "SELECT last_applied_version FROM _change_tracking.consumer_state")
+T0=$(pq -c "SELECT applied_transactions FROM _change_tracking.consumer_state")
+E0=$(pq -c "SELECT applied_events FROM _change_tracking.consumer_state")
 FLUSH0=$(pq -c "SELECT confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name='$SLOT'")
 start_consumer "PGCT_CONSUMER_TEST_CRASH=before-commit"
 pq >/dev/null <<SQL
@@ -305,7 +305,7 @@ wait_consumer_exit 77
 wait_until "slot inactive after crash" pq -c \
     "SELECT NOT active FROM pg_replication_slots WHERE slot_name='$SLOT'"
 assert_eq "no durable state advance before commit" "$V0|$T0|$E0" \
-    "$(pq -c "SELECT last_applied_version || '|' || applied_transactions || '|' || applied_events FROM _change_tracking.logical_state")"
+    "$(pq -c "SELECT last_applied_version || '|' || applied_transactions || '|' || applied_events FROM _change_tracking.consumer_state")"
 assert_eq "no visible event before commit" "0" \
     "$(pq -c "SELECT count(*) FROM _change_tracking.track_$ITEMS_TID WHERE id=301")"
 assert_eq "no feedback before commit" "$FLUSH0" \
@@ -313,7 +313,7 @@ assert_eq "no feedback before commit" "$FLUSH0" \
 start_consumer
 bump_barrier
 assert_eq "retry applied batch once" "$((V0 + 2))|$((T0 + 2))|$((E0 + 3))" \
-    "$(pq -c "SELECT last_applied_version || '|' || applied_transactions || '|' || applied_events FROM _change_tracking.logical_state")"
+    "$(pq -c "SELECT last_applied_version || '|' || applied_transactions || '|' || applied_events FROM _change_tracking.consumer_state")"
 assert_eq "retry has one raw event for key" "1" \
     "$(pq -c "SELECT count(*) FROM _change_tracking.track_$ITEMS_TID WHERE id=301")"
 assert_eq "target transaction raw events once" "2" \
@@ -321,9 +321,9 @@ assert_eq "target transaction raw events once" "2" \
 
 echo "=== case 7: consumer crash after durable commit before feedback ==="
 stop_consumer
-V1=$(pq -c "SELECT last_applied_version FROM _change_tracking.logical_state")
-T1=$(pq -c "SELECT applied_transactions FROM _change_tracking.logical_state")
-E1=$(pq -c "SELECT applied_events FROM _change_tracking.logical_state")
+V1=$(pq -c "SELECT last_applied_version FROM _change_tracking.consumer_state")
+T1=$(pq -c "SELECT applied_transactions FROM _change_tracking.consumer_state")
+E1=$(pq -c "SELECT applied_events FROM _change_tracking.consumer_state")
 FLUSH1=$(pq -c "SELECT confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name='$SLOT'")
 start_consumer "PGCT_CONSUMER_TEST_CRASH=after-commit"
 pq -c "INSERT INTO public.items VALUES (302, 'crash_after')" >/dev/null
@@ -331,7 +331,7 @@ wait_consumer_exit 77
 wait_until "slot inactive after crash" pq -c \
     "SELECT NOT active FROM pg_replication_slots WHERE slot_name='$SLOT'"
 assert_eq "durable state advanced once" "$((V1 + 1))|$((T1 + 1))|$((E1 + 1))" \
-    "$(pq -c "SELECT last_applied_version || '|' || applied_transactions || '|' || applied_events FROM _change_tracking.logical_state")"
+    "$(pq -c "SELECT last_applied_version || '|' || applied_transactions || '|' || applied_events FROM _change_tracking.consumer_state")"
 assert_eq "raw event persisted once" "1" \
     "$(pq -c "SELECT count(*) FROM _change_tracking.track_$ITEMS_TID WHERE id=302")"
 assert_eq "feedback did not advance" "$FLUSH1" \
@@ -339,7 +339,7 @@ assert_eq "feedback did not advance" "$FLUSH1" \
 start_consumer
 bump_barrier
 assert_eq "redelivery preserved counts and version" "$((V1 + 2))|$((T1 + 2))|$((E1 + 2))" \
-    "$(pq -c "SELECT last_applied_version || '|' || applied_transactions || '|' || applied_events FROM _change_tracking.logical_state")"
+    "$(pq -c "SELECT last_applied_version || '|' || applied_transactions || '|' || applied_events FROM _change_tracking.consumer_state")"
 assert_eq "redelivery did not duplicate raw event" "1" \
     "$(pq -c "SELECT count(*) FROM _change_tracking.track_$ITEMS_TID WHERE id=302")"
 assert_eq "one version row per transaction" "2" \
@@ -347,9 +347,9 @@ assert_eq "one version row per transaction" "2" \
 
 echo "=== case 11: server restart with consumer down ==="
 stop_consumer
-V2=$(pq -c "SELECT last_applied_version FROM _change_tracking.logical_state")
-T2=$(pq -c "SELECT applied_transactions FROM _change_tracking.logical_state")
-E2=$(pq -c "SELECT applied_events FROM _change_tracking.logical_state")
+V2=$(pq -c "SELECT last_applied_version FROM _change_tracking.consumer_state")
+T2=$(pq -c "SELECT applied_transactions FROM _change_tracking.consumer_state")
+E2=$(pq -c "SELECT applied_events FROM _change_tracking.consumer_state")
 pq -c "INSERT INTO public.items VALUES (303, 'across_restart')" >/dev/null
 pg_ctl -D "$PGDATA" stop -m fast -w >/dev/null
 pg_ctl -D "$PGDATA" -l "$PGDATA/server.log" start -w >/dev/null
@@ -361,13 +361,107 @@ for i in $(seq 1 100); do
     sleep 0.05
 done
 assert_eq "state durable across restart" "$V2|$T2|$E2" \
-    "$(pq -c "SELECT last_applied_version || '|' || applied_transactions || '|' || applied_events FROM _change_tracking.logical_state")"
+    "$(pq -c "SELECT last_applied_version || '|' || applied_transactions || '|' || applied_events FROM _change_tracking.consumer_state")"
 start_consumer
 bump_barrier
 assert_eq "restart resumed without loss or duplicate" "$((V2 + 2))|$((T2 + 2))|$((E2 + 2))" \
-    "$(pq -c "SELECT last_applied_version || '|' || applied_transactions || '|' || applied_events FROM _change_tracking.logical_state")"
+    "$(pq -c "SELECT last_applied_version || '|' || applied_transactions || '|' || applied_events FROM _change_tracking.consumer_state")"
 assert_eq "raw event across restart once" "1" \
     "$(pq -c "SELECT count(*) FROM _change_tracking.track_$ITEMS_TID WHERE id=303")"
+
+echo "=== case 12: checkpoint saved with replica snapshot keeps concurrent insert ==="
+pq >/dev/null <<SQL
+CREATE TABLE public.snapshot_replica (id integer PRIMARY KEY, v text);
+CREATE TABLE public.snapshot_checkpoint (
+    singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+    version bigint NOT NULL
+);
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+SELECT change_tracking.current_version() AS cp \gset
+TRUNCATE public.snapshot_replica;
+INSERT INTO public.snapshot_replica SELECT id, v FROM public.items;
+INSERT INTO public.snapshot_checkpoint (singleton, version)
+VALUES (true, :cp);
+COMMIT;
+SQL
+
+pq -c "INSERT INTO public.items VALUES (401, 'first_batch')" >/dev/null
+bump_barrier
+CP_FIRST=$(pq -c "SELECT change_tracking.current_version()")
+
+mkfifo "$TMP/fifo_checkpoint"
+psql "${PQ_OPTS[@]}" -d "$DB" < "$TMP/fifo_checkpoint" \
+    > "$TMP/session_checkpoint.out" 2>&1 &
+SESSION_CP_PID=$!
+exec 4>"$TMP/fifo_checkpoint"
+printf '%s\n' \
+    "BEGIN ISOLATION LEVEL REPEATABLE READ;" \
+    "SELECT version AS saved_checkpoint FROM public.snapshot_checkpoint \\gset" \
+    "SELECT change_tracking.current_version() AS next_checkpoint \\gset" \
+    "\\! touch $TMP/checkpoint_ready" >&4
+wait_for_file "$TMP/checkpoint_ready"
+
+pq -c "INSERT INTO public.items VALUES (402, 'second_batch')" >/dev/null
+bump_barrier
+CP_SECOND=$(pq -c "SELECT change_tracking.current_version()")
+
+printf '%s\n' \
+    "INSERT INTO public.snapshot_replica (id, v)" \
+    "SELECT ct.id, s.v" \
+    "FROM change_tracking.$ITEMS_FN(:saved_checkpoint) AS ct" \
+    "JOIN public.items AS s ON s.id = ct.id" \
+    "WHERE ct.change_operation IN ('I', 'U')" \
+    "ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v;" \
+    "DELETE FROM public.snapshot_replica AS r" \
+    "WHERE EXISTS (" \
+    "    SELECT 1 FROM change_tracking.$ITEMS_FN(:saved_checkpoint) AS ct" \
+    "    WHERE ct.id = r.id AND ct.change_operation = 'D'" \
+    ");" \
+    "UPDATE public.snapshot_checkpoint SET version = :next_checkpoint;" \
+    "COMMIT;" \
+    "\\q" >&4
+exec 4>&-
+wait "$SESSION_CP_PID"
+if grep -q "ERROR" "$TMP/session_checkpoint.out"; then
+    cat "$TMP/session_checkpoint.out"
+    fail "checkpoint snapshot session reported an error"
+fi
+
+assert_eq "first batch applied only its visible insert" "1|0" \
+    "$(pq -c "SELECT count(*) FILTER (WHERE id = 401), count(*) FILTER (WHERE id = 402) FROM public.snapshot_replica")"
+assert_eq "first batch saved its snapshot checkpoint" "$CP_FIRST" \
+    "$(pq -c "SELECT version FROM public.snapshot_checkpoint")"
+assert_eq "concurrent commit advanced source checkpoint" "$CP_SECOND" \
+    "$(pq -c "SELECT change_tracking.current_version()")"
+
+pq >/dev/null <<SQL
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+SELECT version AS saved_checkpoint FROM public.snapshot_checkpoint \gset
+SELECT change_tracking.current_version() AS next_checkpoint \gset
+INSERT INTO public.snapshot_replica (id, v)
+SELECT ct.id, s.v
+FROM change_tracking.$ITEMS_FN(:saved_checkpoint) AS ct
+JOIN public.items AS s ON s.id = ct.id
+WHERE ct.change_operation IN ('I', 'U')
+ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v;
+DELETE FROM public.snapshot_replica AS r
+WHERE EXISTS (
+    SELECT 1 FROM change_tracking.$ITEMS_FN(:saved_checkpoint) AS ct
+    WHERE ct.id = r.id AND ct.change_operation = 'D'
+);
+UPDATE public.snapshot_checkpoint SET version = :next_checkpoint;
+COMMIT;
+SQL
+assert_eq "second batch applied concurrent insert" "1" \
+    "$(pq -c "SELECT count(*) FROM public.snapshot_replica WHERE id = 402")"
+assert_eq "second batch saved newer checkpoint" "$CP_SECOND" \
+    "$(pq -c "SELECT version FROM public.snapshot_checkpoint")"
+DIFF_SNAPSHOT=$(pq -c "SELECT count(*) FROM (
+    (SELECT id, v FROM public.items EXCEPT SELECT id, v FROM public.snapshot_replica)
+    UNION ALL
+    (SELECT id, v FROM public.snapshot_replica EXCEPT SELECT id, v FROM public.items)
+) diff")
+assert_eq "snapshot replica converges after second batch" "0" "$DIFF_SNAPSHOT"
 
 echo "=== convergence after drain ==="
 pq >/dev/null <<SQL
@@ -409,6 +503,7 @@ assert_eq "comp replica converges in both directions" "0" "$DIFF_COMP"
 
 echo "=== cleanup ==="
 stop_consumer
+pq -c "DROP EXTENSION pg_change_tracking" >/dev/null
 assert_eq "slot inactive before drop" "t" \
     "$(pq -c "SELECT NOT active FROM pg_replication_slots WHERE slot_name='$SLOT'")"
 pq -c "SELECT pg_drop_replication_slot('$SLOT')" >/dev/null

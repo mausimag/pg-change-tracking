@@ -5,6 +5,13 @@ SELECT relation::text, tracking_id, change_function
 FROM change_tracking.tracked_relations
 ORDER BY relation::text;
 
+SELECT to_regprocedure('change_tracking.enable(regclass)') IS NOT NULL
+       AS enable_present,
+       to_regclass('_change_tracking.relation_columns') IS NOT NULL
+       AS relation_columns,
+       to_regclass('_change_tracking.consumer_state') IS NOT NULL
+       AS consumer_state;
+
 CREATE FUNCTION public.pgct_expect_error(query text) RETURNS text
 LANGUAGE plpgsql AS $$
 BEGIN
@@ -85,6 +92,10 @@ SELECT change_tracking.enable('public.composite_table');
 SELECT change_tracking.enable('public.products');
 SELECT change_tracking.enable('sales.products');
 SELECT change_tracking.enable('"odd schema"."Odd ""Products"""');
+
+SELECT count(*) AS source_triggers
+FROM pg_trigger
+WHERE tgrelid = 'public.uuid_table'::regclass AND NOT tgisinternal;
 
 SELECT public.pgct_expect_error(
     'SELECT change_tracking.enable(''public.uuid_table'')') AS duplicate;
@@ -207,6 +218,7 @@ $$;
 SELECT count(*) AS tracked FROM change_tracking.tracked_relations;
 SELECT count(*) AS relations FROM _change_tracking.relations;
 SELECT count(*) AS key_columns FROM _change_tracking.key_columns;
+SELECT count(*) AS relation_columns FROM _change_tracking.relation_columns;
 SELECT count(*) AS aux_tables
 FROM pg_class c
 JOIN pg_namespace n ON n.oid = c.relnamespace

@@ -3,9 +3,9 @@ set -euo pipefail
 
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-DB="${PGCT_IDLE_DB:-pgct_exp2_idle_memory}"
-SLOT="${PGCT_IDLE_SLOT:-pgct_exp2_idle_slot}"
-PUB="${PGCT_IDLE_PUB:-pgct_exp2_idle_pub}"
+DB="${PGCT_IDLE_DB:-pgct_test_idle_memory}"
+SLOT="${PGCT_IDLE_SLOT:-pgct_test_idle_slot}"
+PUB="${PGCT_IDLE_PUB:-pgct_test_idle_pub}"
 RESULTS_DIR="${PGCT_RESULTS_DIR:-/results/idle-memory-$(date -u +%Y%m%dT%H%M%SZ)-$$}"
 mkdir -p "$RESULTS_DIR"
 CONSUMER_LOG="$RESULTS_DIR/consumer.log"
@@ -55,9 +55,9 @@ CREATE TABLE public.barrier (id integer PRIMARY KEY, v integer);
 CREATE TABLE public.unpublished (id integer PRIMARY KEY, v text);
 INSERT INTO public.items SELECT g, 'init' || g FROM generate_series(1, 20) AS g;
 INSERT INTO public.barrier VALUES (1, 0);
-SELECT change_tracking.enable_logical('public.items');
-SELECT change_tracking.enable_logical('public.barrier');
-CREATE PUBLICATION pgct_exp2_idle_pub FOR TABLE public.items, public.barrier;
+SELECT change_tracking.enable('public.items');
+SELECT change_tracking.enable('public.barrier');
+CREATE PUBLICATION pgct_test_idle_pub FOR TABLE public.items, public.barrier;
 SQL
 
 LOAD_SQL="$TMP/load.sql"
@@ -83,12 +83,12 @@ slot_query() {
 }
 
 echo "=== idle: no source writers, versions and progress stop growing ==="
-STATE_BEFORE=$(pq -c "SELECT last_applied_version || '|' || applied_transactions || '|' || applied_events || '|' || updated_at FROM _change_tracking.logical_state")
+STATE_BEFORE=$(pq -c "SELECT last_applied_version || '|' || applied_transactions || '|' || applied_events || '|' || updated_at FROM _change_tracking.consumer_state")
 VERSIONS_BEFORE=$(pq -c "SELECT count(*) FROM _change_tracking.versions")
 AUX_BEFORE=$(pq -c "SELECT count(*) FROM _change_tracking.track_$ITEMS_TID")
 echo "idle state before: $STATE_BEFORE"
 sleep 2
-STATE_AFTER=$(pq -c "SELECT last_applied_version || '|' || applied_transactions || '|' || applied_events || '|' || updated_at FROM _change_tracking.logical_state")
+STATE_AFTER=$(pq -c "SELECT last_applied_version || '|' || applied_transactions || '|' || applied_events || '|' || updated_at FROM _change_tracking.consumer_state")
 assert_eq "idle versions/progress stop growing" "$STATE_BEFORE" "$STATE_AFTER"
 assert_eq "idle version rows unchanged" "$VERSIONS_BEFORE" \
     "$(pq -c "SELECT count(*) FROM _change_tracking.versions")"
@@ -104,9 +104,9 @@ slot_query
 [ "$RET_UNPUB" -gt "$RET_BEFORE" ] || fail "unpublished writes did not increase retained WAL"
 echo "ok - unpublished WAL increased retained bytes from $RET_BEFORE to $RET_UNPUB"
 assert_eq "unpublished writes consumed no version" "$STATE_AFTER" \
-    "$(pq -c "SELECT last_applied_version || '|' || applied_transactions || '|' || applied_events || '|' || updated_at FROM _change_tracking.logical_state")"
+    "$(pq -c "SELECT last_applied_version || '|' || applied_transactions || '|' || applied_events || '|' || updated_at FROM _change_tracking.consumer_state")"
 bump_barrier
-DURABLE_END=$(pq -c "SELECT last_applied_end_lsn::text FROM _change_tracking.logical_state")
+DURABLE_END=$(pq -c "SELECT last_applied_end_lsn::text FROM _change_tracking.consumer_state")
 CONFIRMED=$(pq -c "SELECT confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name='$SLOT'")
 assert_eq "barrier confirmed durable end" "$DURABLE_END" "$CONFIRMED"
 slot_query
@@ -121,7 +121,7 @@ rss() {
 RSS_BEFORE=$(rss)
 TEMP_BEFORE=$(pq -c "SELECT temp_files || '|' || temp_bytes FROM pg_stat_database WHERE datname=current_database()")
 CP_LARGE=$(pq -c "SELECT change_tracking.current_version()")
-STATE_LARGE_BEFORE=$(pq -c "SELECT applied_transactions || '|' || applied_events FROM _change_tracking.logical_state")
+STATE_LARGE_BEFORE=$(pq -c "SELECT applied_transactions || '|' || applied_events FROM _change_tracking.consumer_state")
 START_NS=$(date +%s%N)
 pq >/dev/null <<SQL
 BEGIN;
@@ -146,9 +146,9 @@ echo "source_tx_ms=$SOURCE_MS drain_ms=$DRAIN_MS"
 echo "rss_before=[$RSS_BEFORE]"
 echo "rss_after=[$RSS_AFTER]"
 assert_eq "large transaction consumed one version plus barrier" "$((CP_LARGE + 2))" \
-    "$(pq -c "SELECT last_applied_version FROM _change_tracking.logical_state")"
+    "$(pq -c "SELECT last_applied_version FROM _change_tracking.consumer_state")"
 assert_eq "large transaction event counts" "$((${STATE_LARGE_BEFORE%%|*} + 2))|$((${STATE_LARGE_BEFORE##*|} + 10001))" \
-    "$(pq -c "SELECT applied_transactions || '|' || applied_events FROM _change_tracking.logical_state")"
+    "$(pq -c "SELECT applied_transactions || '|' || applied_events FROM _change_tracking.consumer_state")"
 assert_eq "many changes raw rows once" "5000" \
     "$(pq -c "SELECT count(*) FROM _change_tracking.track_$ITEMS_TID WHERE id=1 AND change_version=$((CP_LARGE + 1))")"
 assert_eq "bulk inserts raw rows once" "5000" \
@@ -171,6 +171,7 @@ grep -E "Execution Time|Disk|Spill|Sort Method|HashAggregate|Planning" \
 
 echo "=== cleanup ==="
 stop_consumer
+pq -c "DROP EXTENSION pg_change_tracking" >/dev/null
 pq -c "SELECT pg_drop_replication_slot('$SLOT')" >/dev/null
 SLOT_OWNED=0
 assert_eq "slot removed" "0" \

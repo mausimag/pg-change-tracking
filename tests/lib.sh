@@ -1,14 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if command -v pg_config >/dev/null 2>&1; then
+    PATH="$(pg_config --bindir):$PATH"
+    export PATH
+fi
+
 : "${PGHOST:?PGHOST must point at the disposable test cluster socket}"
 : "${PGPORT:=55432}"
 : "${PGUSER:=postgres}"
 export PGHOST PGPORT PGUSER
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-REPO_ROOT=$(cd "$SCRIPT_DIR/../../.." && pwd)
-CONSUMER=${CONSUMER:-"$REPO_ROOT/experimental/logical/pgct_logical_consumer"}
+REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
+CONSUMER=${CONSUMER:-"$REPO_ROOT/pgct_consumer"}
 CONNINFO="host=$PGHOST port=$PGPORT user=$PGUSER"
 
 fail() {

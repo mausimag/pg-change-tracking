@@ -3,8 +3,8 @@
 > **Prototype for testing only. Do not use in production.**
 
 Find out which rows changed since your last sync. This PostgreSQL 18 extension
-returns one row per changed primary key, including keys of deleted rows.
-It follows the model of SQL Server Change Tracking.
+returns one row per changed primary key, including keys of deleted rows. It
+follows the model of SQL Server Change Tracking.
 
 For example, if a product was updated twice and another was deleted after
 your last checkpoint, the result might look like this.
@@ -15,53 +15,53 @@ your last checkpoint, the result might look like this.
 | 23 | 44 | D |
 
 Use `I` (insert) and `U` (update) to fetch current values from the source.
-Use `D` (delete) to remove the key at the destination. The extension keeps
-keys and operations only. It cannot reconstruct previous row values.
+Use `D` (delete) to remove the key at the destination.
 
-## Getting started
+## Requirements
 
-Build with PostgreSQL 18 server headers and PGXS. The Dev Container includes both.
+- PostgreSQL 18 with `wal_level = logical`.
+- PGXS and PostgreSQL 18 server headers to build the extension.
+- libpq development headers to build the standalone consumer.
+- An explicit publication for tracked tables.
+- A persistent logical replication slot managed by the consumer.
+
+## Installation
 
 ```sh
 make
 make install
 ```
 
-For an existing table with a primary key, run the following in your database.
+The build produces the `pg_change_tracking` extension and the standalone
+`pgct_consumer` executable, and installs both into the PostgreSQL
+installation.
 
-```sql
-CREATE EXTENSION pg_change_tracking;
-SELECT change_tracking.enable('public.products');
-```
+## How it works
 
-Tracking starts with future writes. [Copy existing rows and read your first
-batch of changes](docs/usage.md#try-it-in-psql).
+Changes are captured through native PostgreSQL logical decoding. An explicit
+publication selects the tracked tables, and a persistent replication slot
+retains the WAL needed by `pgct_consumer`. The consumer reads committed
+transactions through `pgoutput`, writes typed change records and a durable
+checkpoint in one destination transaction, and acknowledges the slot only
+after that commit.
 
-## How changes are captured
+Writers do not run trigger code and do not take a global tracking lock.
+Changes become visible after the consumer applies them, so source and
+destination converge asynchronously. While synchronization state exists, the
+tracked table set and bound publication are protected against incompatible
+changes. Run `pgct_consumer bootstrap` once for the consistent initial
+snapshot, then keep `pgct_consumer stream` running.
 
-| Mode | When changes become visible | Main trade-off |
-|---|---|---|
-| [Triggers](docs/usage.md) (default) | At source commit | Writers to tracked tables wait on a shared counter. |
-| [Logical decoding](experimental/logical/README.md) (experimental) | After a separate consumer applies the commit | Reads can lag. You must run the consumer and monitor its replication slot. |
+See [usage](docs/usage.md) for a complete setup and synchronization example,
+and [architecture](docs/architecture.md) for ordering, checkpoints, replay,
+retention and recovery.
 
-The default installation needs no preload, replication slot or background
-worker. The [architecture diagram](docs/architecture.md#capture) shows where
-each mode records changes and how they share the read API.
+## Validation
 
-## Maintenance
-
-Tracking metadata grows until you run cleanup. Retention defaults to two days.
-See [manual cleanup and optional pg_cron scheduling](docs/usage.md#retention-and-cleanup).
-
-## Development
-
-Run `make check-format` and `make installcheck` against a disposable PostgreSQL
-server. The latter runs SQL regression tests and multi-session isolation tests
-from `specs/`. The [logical consumer tests](experimental/logical/README.md#validation-commands)
-run separately.
-
-`make test-memory` requires an instrumented PostgreSQL build. The manual memory
-workflow enables assertions, ASan and UBSan with leak detection disabled.
+Run `make check-format` and `make installcheck` against a disposable
+PostgreSQL 18 cluster configured with `wal_level = logical`. Consumer
+integration tests live in `tests/`. `make test-memory` requires an
+instrumented PostgreSQL build.
 
 ## License
 
